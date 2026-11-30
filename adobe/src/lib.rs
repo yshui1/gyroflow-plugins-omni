@@ -385,6 +385,7 @@ impl CrossThreadInstance {
             reload_values_from_project:     true,
             keep_adjustments:               false,
             keep_input_adjustments:         false,
+            load_lens_stretch:              false,
             ever_changed:                   false,
             opencl_disabled:                false,
             cache_keyframes_every_frame:    true,

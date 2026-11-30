@@ -764,6 +764,9 @@ pub struct GyroflowPluginBaseInstance {
     pub keep_adjustments: bool,
     /// Preserve the rotation and stretch controls too when keeping adjustments for a different source.
     pub keep_input_adjustments: bool,
+    /// A lens profile was loaded with "Load preset/lens profile" or the profile list: its stretch is loaded into the
+    /// stretch controls with it, adjustments kept or not (see `lens_stretch_for`)
+    pub load_lens_stretch: bool,
 
     pub original_video_size: (usize, usize),
     pub original_output_size: (usize, usize),
@@ -806,6 +809,7 @@ impl Clone for GyroflowPluginBaseInstance {
             reload_values_from_project:     self.reload_values_from_project,
             keep_adjustments:               self.keep_adjustments,
             keep_input_adjustments:         self.keep_input_adjustments,
+            load_lens_stretch:              self.load_lens_stretch,
             ever_changed:                   self.ever_changed,
             opencl_disabled:                self.opencl_disabled,
             cache_keyframes_every_frame:    self.cache_keyframes_every_frame,
@@ -833,6 +837,7 @@ impl Default for GyroflowPluginBaseInstance {
             reload_values_from_project:     true,
             keep_adjustments:               false,
             keep_input_adjustments:         false,
+            load_lens_stretch:              false,
             ever_changed:                   false,
             opencl_disabled:                false,
             cache_keyframes_every_frame:    true,
@@ -1822,6 +1827,7 @@ impl GyroflowPluginBaseInstance {
                 self.fps = gf_params.fps;
                 let loaded = gf_params.duration_ms > 0.0;
                 let reload_adjustments = self.reload_values_from_project;
+                { let lens = stab.lens.read(); log::info!("Lens after load: {:?} (stretch {}), loaded {loaded}, reload values {}, keep adjustments {}/{}", Self::loaded_lens_name(&lens), lens.input_horizontal_stretch, self.reload_values_from_project, self.keep_adjustments, self.keep_input_adjustments); }
                 if loaded && self.reload_values_from_project {
                     self.reload_values_from_project = false;
                     params.set_f64(Params::OutputWidth,            self.original_output_size.0 as f64)?;
@@ -1832,8 +1838,20 @@ impl GyroflowPluginBaseInstance {
                     params.set_string(Params::LoadedLens, &Self::loaded_lens_name(&stab.lens.read()))?;
                     if reload_input_adjustments {
                         params.set_f64(Params::Rotation, gf_params.video_rotation)?;
-                        GyroflowPluginBase::set_input_horizontal_stretch(params, stab.lens.read().input_horizontal_stretch)?;
-                        GyroflowPluginBase::set_input_vertical_stretch(params, stab.lens.read().input_vertical_stretch)?;
+                    }
+                    let load_lens_stretch = std::mem::take(&mut self.load_lens_stretch);
+                    {
+                        let lens = stab.lens.read();
+                        log::info!("Loaded lens {:?} (stretch {} x {}), host scaling {:?}, stretch controls {}", Self::loaded_lens_name(&lens), lens.input_horizontal_stretch, lens.input_vertical_stretch, self.host_scaling,
+                            if reload_input_adjustments || load_lens_stretch { "set from it" } else { "kept" });
+                    }
+                    if reload_input_adjustments || load_lens_stretch {
+                        let (horizontal, vertical) = {
+                            let lens = stab.lens.read();
+                            Self::lens_stretch_for(self.host_scaling, (lens.input_horizontal_stretch, lens.input_vertical_stretch))
+                        };
+                        GyroflowPluginBase::set_input_horizontal_stretch(params, horizontal)?;
+                        GyroflowPluginBase::set_input_vertical_stretch(params, vertical)?;
                     }
                 }
                 // The adjustments, unless they came with the effect
@@ -2061,6 +2079,13 @@ impl GyroflowPluginBaseInstance {
             let over_project = params.get_string(Params::ProjectPath)?.ends_with(".gyroflow");
             let mark = |x: String| if over_project { GyroflowPluginBase::mark_loaded_over_project(&x) } else { x };
             if d.to_ascii_lowercase().ends_with(".json") {
+                // Set here, in the host's parameter change, so the Inspector shows it: set from a render, Resolve
+                // applies a value without showing it
+                if let Some(stretch) = Self::profile_stretch(&contents) {
+                    self.set_lens_stretch(params, stretch)?;
+                } else {
+                    self.load_lens_stretch = true;
+                }
                 params.set_string(Params::EmbeddedLensProfile, &mark(contents))?;
             } else if let Some(video) = GyroflowPluginBase::project_video_file(&contents) {
                 // A project rather than a preset. The one of this clip is loaded as the project, like with "Browse". Of
@@ -2081,9 +2106,48 @@ impl GyroflowPluginBaseInstance {
                 params.set_string(Params::InstanceId, &format!("{}", fastrand::u64(..)))?;
             }
             self.reload_values_from_project = true;
+            if !d.to_ascii_lowercase().ends_with(".json") {
+                self.load_lens_stretch = true;
+            }
         }
         self.clear_stab(&manager_cache);
         Ok(())
+    }
+
+    /// The input stretch (horizontal, vertical) of a lens profile's JSON, `None` when it isn't one
+    fn profile_stretch(profile: &str) -> Option<(f64, f64)> {
+        let json = serde_json::from_str::<serde_json::Value>(profile).ok()?;
+        let obj = json.as_object()?;
+        if !obj.contains_key("calib_dimension") && !obj.contains_key("fisheye_params") { return None; }
+        let get = |k: &str| obj.get(k).and_then(|x| x.as_f64()).filter(|x| x.is_finite() && *x > 0.01).unwrap_or(1.0);
+        Some((get("input_horizontal_stretch"), get("input_vertical_stretch")))
+    }
+
+    /// Sets the stretch controls for a loaded profile's `stretch`, by the host's scaling (see `lens_stretch_for`)
+    fn set_lens_stretch(&self, params: &mut dyn GyroflowPluginParams, stretch: (f64, f64)) -> PluginResult<()> {
+        let (horizontal, vertical) = Self::lens_stretch_for(self.host_scaling, stretch);
+        log::info!("Profile stretch {stretch:?}, host scaling {:?}: stretch controls set to {horizontal} x {vertical}", self.host_scaling);
+        GyroflowPluginBase::set_input_horizontal_stretch(params, horizontal)?;
+        GyroflowPluginBase::set_input_vertical_stretch(params, vertical)
+    }
+
+    /// The stretch of the profile loaded with "Load preset/lens profile" or the profile list, set again for the host's
+    /// scaling, once it changed (see `set_host_scaling`). Nothing without such a profile
+    pub fn refresh_lens_stretch(&self, params: &mut dyn GyroflowPluginParams) -> PluginResult<()> {
+        let embedded = params.get_string(Params::EmbeddedLensProfile).unwrap_or_default();
+        match Self::profile_stretch(&embedded) {
+            Some(stretch) => self.set_lens_stretch(params, stretch),
+            None => Ok(()),
+        }
+    }
+
+    /// The stretch controls for a loaded `lens` (horizontal, vertical): the profile's where the host fits the clip in the
+    /// timeline (or stretches it to it), and none where it fills the timeline and crops the rest
+    pub fn lens_stretch_for(scaling: HostScaling, stretch: (f64, f64)) -> (f64, f64) {
+        match scaling {
+            HostScaling::Crop => (1.0, 1.0),
+            HostScaling::Fit | HostScaling::Stretch => stretch,
+        }
     }
 
     pub fn param_changed(&mut self, params: &mut dyn GyroflowPluginParams, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, param: Params, user_edited: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -2958,7 +3022,14 @@ mod tests {
             }).to_string()).unwrap();
             let mut inst = GyroflowPluginBaseInstance { fixed_output_size: true, framebuffer_inverted: true, anamorphic_adjust_size: false, reload_values_from_project: true,
                 crop_to_timeline_window: true, host_scaling: scaling, timeline_size: (5184, 2160), ..Default::default() };
-            let stab = inst.stab_manager(&mut params, &cache(), (5184, 2160), false).unwrap();
+            let c = cache();
+            let mut stab = inst.stab_manager(&mut params, &c, (5184, 2160), false).unwrap();
+            if scaling == HostScaling::Crop {
+                // Filling the timeline, a loaded profile leaves the stretch at none (see `lens_stretch_for`): set by hand here
+                assert_eq!(GyroflowPluginBase::get_squeeze(&params), 1.0);
+                GyroflowPluginBase::set_input_horizontal_stretch(&mut params, 1.5).unwrap();
+                stab = inst.stab_manager(&mut params, &c, (5184, 2160), false).unwrap();
+            }
             assert_eq!(GyroflowPluginBase::get_squeeze(&params), 1.5);
             let window = inst.source_window(&params, (3840, 2160), (5184, 2160));
             assert_eq!(stab.params.read().source_window, window);
@@ -3405,6 +3476,63 @@ mod tests {
         assert_eq!(params.get_f64(Params::RollingShutterReadout).unwrap(), expected);
         assert_eq!(stab.params.read().frame_readout_time, expected);
         assert_eq!(stab.lens.read().frame_readout_time, Some(99.0));
+    }
+
+    #[test]
+    fn lens_stretch_follows_host_scaling() {
+        let stab = StabilizationManager::default();
+        stab.load_lens_profile(include_str!("../tests/fixtures/sony_aivascope_1_5x.json")).unwrap();
+        let lens = stab.lens.read();
+        let stretch = (lens.input_horizontal_stretch, lens.input_vertical_stretch);
+        assert!(stretch.0 > 1.0);
+        assert_eq!(GyroflowPluginBaseInstance::lens_stretch_for(HostScaling::Fit, stretch), stretch);
+        assert_eq!(GyroflowPluginBaseInstance::lens_stretch_for(HostScaling::Stretch, stretch), stretch);
+        assert_eq!(GyroflowPluginBaseInstance::lens_stretch_for(HostScaling::Crop, stretch), (1.0, 1.0));
+        assert_eq!(GyroflowPluginBaseInstance::profile_stretch(include_str!("../tests/fixtures/sony_aivascope_1_5x.json")), Some(stretch));
+        assert_eq!(GyroflowPluginBaseInstance::profile_stretch("{\"title\": \"a preset\"}"), None);
+
+        // Set as the profile is loaded, for the scaling of the moment, and again when the scaling changes
+        let dir = std::env::temp_dir().join(format!("gyroflow-stretch-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("profile.json");
+        std::fs::write(&profile, include_str!("../tests/fixtures/sony_aivascope_1_5x.json")).unwrap();
+        let mut params = params();
+        let mut inst = GyroflowPluginBaseInstance { keep_adjustments: true, keep_input_adjustments: true, ..Default::default() };
+        inst.load_lens_or_preset(&mut params, &cache(), &profile.display().to_string()).unwrap();
+        assert_eq!(GyroflowPluginBase::get_squeeze(&params), stretch.0);
+        inst.host_scaling = HostScaling::Crop;
+        inst.refresh_lens_stretch(&mut params).unwrap();
+        assert_eq!(GyroflowPluginBase::get_squeeze(&params), 1.0);
+        inst.host_scaling = HostScaling::Fit;
+        inst.refresh_lens_stretch(&mut params).unwrap();
+        assert_eq!(GyroflowPluginBase::get_squeeze(&params), stretch.0);
+        inst.host_scaling = HostScaling::Crop;
+        inst.load_lens_or_preset(&mut params, &cache(), &profile.display().to_string()).unwrap();
+        assert_eq!(GyroflowPluginBase::get_squeeze(&params), 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GYROFLOW_ANAMORPHIC_SONY_CLIP=<a Sony clip>, GYROFLOW_ANAMORPHIC_SONY_PROFILE=<an anamorphic profile of its lens>
+    #[test]
+    #[ignore = "requires a Sony clip and an anamorphic profile of its lens"]
+    fn loaded_lens_profile_sets_the_stretch_of_a_pasted_effect() {
+        let path = std::env::var("GYROFLOW_ANAMORPHIC_SONY_CLIP").unwrap();
+        let profile = std::env::var("GYROFLOW_ANAMORPHIC_SONY_PROFILE").unwrap();
+        let stretch: f64 = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&profile).unwrap()).unwrap()["input_horizontal_stretch"].as_f64().unwrap();
+        assert!(stretch > 1.0);
+        for (scaling, expected) in [(HostScaling::Fit, stretch), (HostScaling::Crop, 1.0)] {
+            let mut params = params();
+            params.set_string(Params::ProjectPath, &path).unwrap();
+            params.set_f64(Params::VideoSpeed, 100.0).unwrap();
+            let c = cache();
+            // Pasted from another clip, the effect keeps its adjustments, the stretch controls among them
+            let mut instance = GyroflowPluginBaseInstance { reload_values_from_project: true, keep_adjustments: true, keep_input_adjustments: true, fixed_output_size: true, host_scaling: scaling, ..Default::default() };
+            instance.stab_manager(&mut params, &c, (5184, 2160), false).unwrap();
+            GyroflowPluginBase::set_input_horizontal_stretch(&mut params, 1.33).unwrap();
+            instance.load_lens_or_preset(&mut params, &c, &profile).unwrap();
+            instance.stab_manager(&mut params, &c, (5184, 2160), false).unwrap();
+            assert_eq!(GyroflowPluginBase::get_squeeze(&params), expected, "{scaling:?}");
+        }
     }
 
     /// GYROFLOW_GENERIC_SONY_CLIP=<a Sony clip>, GYROFLOW_GENERIC_SONY_PROFILE=<a calibrated profile of its lens>

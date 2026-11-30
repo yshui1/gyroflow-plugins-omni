@@ -923,6 +923,7 @@ impl Execute for GyroflowPlugin {
                         reload_values_from_project:  false,
                         keep_adjustments:            false,
                         keep_input_adjustments:      true,
+                        load_lens_stretch:           false,
                         ever_changed:                false,
                         opencl_disabled:             false,
                         cache_keyframes_every_frame: true,
@@ -1013,10 +1014,26 @@ impl Execute for GyroflowPlugin {
                         instance_data.plugin.timeline_size = ((rect.x2 - rect.x1) as usize, (rect.y2 - rect.y1) as usize);
                     }
 
-                    instance_data.plugin.param_changed(&mut instance_data.params, &self.gyroflow_plugin.manager_cache, param, in_args.get_change_reason()? == Change::UserEdited).map_err(|e| {
+                    // A profile's stretch is set for how Resolve fits the clip (see `lens_stretch_for`): as it is now, not
+                    // as of the last render
+                    let lens_stretch_follows = matches!(param, Params::LoadLens | Params::LensProfileList | Params::ResolveScaling);
+                    if lens_stretch_follows {
+                        let scaling = instance_data.host_scaling();
+                        instance_data.plugin.set_host_scaling(&mut instance_data.params, &self.gyroflow_plugin.manager_cache, scaling);
+                    }
+
+                    let user_edited = in_args.get_change_reason()? == Change::UserEdited;
+                    instance_data.plugin.param_changed(&mut instance_data.params, &self.gyroflow_plugin.manager_cache, param, user_edited).map_err(|e| {
                         log::error!("param_changed error: {e:?}");
                         Error::InvalidAction
                     })?;
+                    // Chosen in the Inspector, the scaling sets the loaded profile's stretch again, where the Inspector shows it
+                    if param == Params::ResolveScaling && user_edited {
+                        instance_data.plugin.refresh_lens_stretch(&mut instance_data.params).map_err(|e| {
+                            log::error!("refresh_lens_stretch error: {e:?}");
+                            Error::InvalidAction
+                        })?;
+                    }
                 } else {
                     log::error!("Unknown param name: {:?}", in_args.get_name()?);
                 }
