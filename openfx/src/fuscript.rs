@@ -3,11 +3,95 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use gyroflow_plugin_base::parking_lot::Mutex;
 use gyroflow_plugin_base::rfd;
+use gyroflow_plugin_base::{ GyroflowPluginBase, HostScaling };
+use std::time::{ Duration, Instant };
 
 const FAILED_MSG: &str = "This feature relies on external scripting and is only available in paid Resolve Studio. You have to allow executing scripts:\n
 Set \"Preferences -> General -> External scripting using\" to \"Local\".\n\n
 It must be the currently displayed video on the timeline.\n
 It is also impossible to query file path on a compound clip.\n\nIn any case, you can just select the video or project file using the \"Browse\" button.";
+
+/// How Resolve places clips in the current timeline, as last read with fuscript (see `resolve_scaling`)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolveScalingInfo {
+    /// The timeline's Mismatched resolution files setting, `None` when it's one the plugin doesn't follow
+    pub timeline: Option<HostScaling>,
+    /// The file of the clip under the playhead, and its own Scaling: `Some(None)` when it's one the plugin doesn't
+    /// follow, `None` when it follows the timeline's
+    pub item_path: String,
+    pub item: Option<Option<HostScaling>>,
+}
+impl ResolveScalingInfo {
+    /// The scaling of the clip of `source_path`: its own when it's the one under the playhead, the timeline's otherwise
+    pub fn for_clip(&self, source_path: &str) -> Option<HostScaling> {
+        match self.item {
+            Some(item) if !source_path.is_empty() && GyroflowPluginBase::same_file(&self.item_path, source_path) => item,
+            _ => self.timeline,
+        }
+    }
+
+    /// Parses the output of `SCALING_SCRIPT`: the timeline setting, the item's Scaling and file, then the values of
+    /// resolve.SCALE_USE_PROJECT, _CROP, _FIT, _FILL and _STRETCH (`nil` where the API doesn't have them)
+    fn parse(stdout: &str) -> Option<Self> {
+        let lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
+        if lines.len() < 3 { return None; }
+        let constant = |i: usize, default: i64| lines.get(3 + i).and_then(|x| x.parse::<f64>().ok()).map(|x| x as i64).unwrap_or(default);
+        let (use_project, center_crop, fit, fill, stretch) = (constant(0, 0), constant(1, 1), constant(2, 2), constant(3, 3), constant(4, 4));
+        let item = lines[1].parse::<f64>().ok().map(|x| x as i64).and_then(|x| {
+            // The Inspector's Crop is a center crop with no resizing, its Fill the project setting's "with crop"
+            if x == use_project { None }
+            else if x == fit { Some(Some(HostScaling::Fit)) }
+            else if x == fill { Some(Some(HostScaling::Crop)) }
+            else if x == stretch { Some(Some(HostScaling::Stretch)) }
+            else { let _ = center_crop; Some(None) }
+        });
+        Some(Self { timeline: HostScaling::from_resolve_setting(lines[0]), item_path: replace_frame_count(lines[2]), item })
+    }
+}
+
+const SCALING_SCRIPT: &str = "r = Resolve(); tl = r:GetProjectManager():GetCurrentProject():GetCurrentTimeline();
+    print(tl:GetSetting('timelineInputResMismatchBehavior'));
+    it = tl:GetCurrentVideoItem(); mp = it and it:GetMediaPoolItem();
+    print(it and it:GetProperty('Scaling') or ''); print(mp and mp:GetClipProperty()['File Path'] or '');
+    print(r.SCALE_USE_PROJECT); print(r.SCALE_CROP); print(r.SCALE_FIT); print(r.SCALE_FILL); print(r.SCALE_STRETCH)";
+
+struct ScalingQuery { info: Option<ResolveScalingInfo>, asked: Option<Instant>, running: bool, failed: bool }
+static SCALING_QUERY: Mutex<ScalingQuery> = Mutex::new(ScalingQuery { info: None, asked: None, running: false, failed: false });
+
+/// How Resolve places clips in the current timeline, as last read. Every few seconds it's read again in the background
+/// (once for all the instances): the setting can change while the effect is shown, and when it does, the clip under
+/// the playhead is rendered again. `None` until the first read, and when external scripting isn't available
+pub fn resolve_scaling() -> Option<ResolveScalingInfo> {
+    const EVERY: Duration = Duration::from_secs(5);
+    let mut query = SCALING_QUERY.lock();
+    let due = query.asked.is_none_or(|t| t.elapsed() >= if query.failed { EVERY * 12 } else { EVERY });
+    if due && !query.running && CurrentFileInfo::is_available() {
+        query.running = true;
+        query.asked = Some(Instant::now());
+        std::thread::spawn(|| {
+            let read = CurrentFileInfo::get_fuscript().and_then(|fuscript| {
+                let mut cmd = std::process::Command::new(fuscript);
+                #[cfg(target_os = "windows")]
+                { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); } // CREATE_NO_WINDOW
+                let out = cmd.args(["-q", "-l", "lua", "-x", SCALING_SCRIPT]).output().ok()?;
+                ResolveScalingInfo::parse(&String::from_utf8_lossy(&out.stdout))
+            });
+            let changed = {
+                let mut query = SCALING_QUERY.lock();
+                query.running = false;
+                query.failed = read.is_none();
+                let changed = read.is_some() && query.info != read;
+                if read.is_some() { query.info = read.clone(); }
+                changed
+            };
+            if changed {
+                log::info!("Resolve scaling: {read:?}");
+                CurrentFileInfo::trigger_render();
+            }
+        });
+    }
+    query.info.clone()
+}
 
 pub fn replace_frame_count(input: &str) -> String {
     use regex::Regex;
@@ -49,6 +133,16 @@ impl CurrentFileInfo {
     }
     pub fn is_available() -> bool {
         Self::get_fuscript().map(|x| x.exists()).unwrap_or_default()
+    }
+    /// Makes Resolve render the clip under the playhead again, by setting one of its properties to what it is
+    pub fn trigger_render() {
+        let Some(fuscript) = Self::get_fuscript() else { return; };
+        let mut cmd = std::process::Command::new(fuscript);
+        #[cfg(target_os = "windows")]
+        { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); } // CREATE_NO_WINDOW
+        let script = "c = Resolve():GetProjectManager():GetCurrentProject():GetCurrentTimeline():GetCurrentVideoItem();
+                          c:SetProperty('FlipX', c:GetProperty('FlipX'))";
+        let _ = cmd.args(["-q", "-l", "lua", "-x", script]).spawn();
     }
     pub fn query(current_file_info: Arc<Mutex<Option<Self>>>, current_file_info_pending: Arc<AtomicBool>) {
         std::thread::spawn(move || {
@@ -127,7 +221,25 @@ impl CurrentFileInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_frame_count;
+    use super::{ replace_frame_count, ResolveScalingInfo, HostScaling };
+
+    #[test]
+    fn reads_the_scaling_of_the_clip() {
+        let out = "scaleToCrop\n0\nC:\\Raw\\A004C021.mxf\n0\n1\n2\n3\n4\n";
+        let info = ResolveScalingInfo::parse(out).unwrap();
+        assert_eq!(info.timeline, Some(HostScaling::Crop));
+        assert_eq!(info.item, None);
+        assert_eq!(info.for_clip("C:\\Raw\\A004C021.mxf"), Some(HostScaling::Crop));
+        // The clip's own Fit, for it only
+        let info = ResolveScalingInfo::parse("scaleToCrop\n2\nC:/a.mxf\nnil\nnil\nnil\nnil\nnil\n").unwrap();
+        assert_eq!(info.for_clip("C:/a.mxf"), Some(HostScaling::Fit));
+        assert_eq!(info.for_clip("C:/b.mxf"), Some(HostScaling::Crop));
+        // Fill is the scaling with crop, Crop a center crop, which isn't followed
+        assert_eq!(ResolveScalingInfo::parse("scaleToFit\n3\nC:/a.mxf\n").unwrap().for_clip("C:/a.mxf"), Some(HostScaling::Crop));
+        assert_eq!(ResolveScalingInfo::parse("scaleToFit\n1\nC:/a.mxf\n").unwrap().for_clip("C:/a.mxf"), None);
+        assert_eq!(ResolveScalingInfo::parse("centerCrop\n\n\n").unwrap().for_clip(""), None);
+        assert_eq!(ResolveScalingInfo::parse(""), None);
+    }
 
     #[test]
     fn only_replaces_a_range_in_the_filename() {

@@ -269,7 +269,7 @@ impl pr::GpuFilter for PremiereGPU {
 
                     let mut buffers = Buffers {
                         input:  BufferDescription { size: src_size,  rect: None,           data: buffers.0, rotation: Some(input_rotation), texture_copy: buffers.2 },
-                        output: BufferDescription { size: dest_size, rect: Some(out_rect), data: buffers.1, rotation: None,                 texture_copy: buffers.2 }
+                        output: BufferDescription { size: dest_size, rect: Some((out_rect.0 as isize, out_rect.1 as isize, out_rect.2, out_rect.3)), data: buffers.1, rotation: None,                 texture_copy: buffers.2 }
                     };
                     if let Err(e) = match pixel_format {
                         pr::PixelFormat::GpuBgra4444_32f => stab.process_pixels::<RGBAf>(timestamp_us, None, &mut buffers),

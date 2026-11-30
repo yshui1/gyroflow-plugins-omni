@@ -72,6 +72,8 @@ const LENS_PROFILE_LIST_PROMPT: &str = "Select a lens profile…";
 fn lens_profile_options() -> Vec<&'static str> {
     std::iter::once(LENS_PROFILE_LIST_PROMPT).chain(lens_profile_library().iter().map(|(name, _)| name.as_str())).collect()
 }
+const RESOLVE_SCALING: (&str, &str, &str) = ("ResolveScaling", "Resolve scaling", "How DaVinci Resolve fits the clip in the timeline: the project's Mismatched resolution files setting, or the clip's own Scaling in the Inspector. Auto reads it from Resolve (needs Resolve Studio with external scripting set to Local), and uses Scale entire image to fit when it can't.");
+const RESOLVE_SCALING_OPTIONS: [&str; 4] = ["Auto (from Resolve)", "Scale entire image to fit", "Scale full frame with crop", "Stretch frame to all corners"];
 const DISTORTION_AWARE_BORDER: (&str, &str, &str) = ("DistortionAwareBorder", "Distortion-Aware Border", "Use the lens distortion model for the stabilization border. RS Compen. Only always uses rectangular geometry.");
 const ROLLING_SHUTTER_GROUP: (&str, &str, &str) = ("RollingShutterGroup", "Rolling Shutter", "");
 const ROLLING_SHUTTER_TOGGLES: [(&str, &str, &str); 2] = [
@@ -125,6 +127,8 @@ fn relabel_params(param_set: &ParamSetHandle, lang: InspectorLanguage) {
     relabel(param_set, id, label, hint, &inspector_language::CHOICES, lang);
     let (id, label, hint) = LENS_PROFILE_LIST;
     relabel(param_set, id, label, hint, &[LENS_PROFILE_LIST_PROMPT], lang);
+    let (id, label, hint) = RESOLVE_SCALING;
+    relabel(param_set, id, label, hint, &RESOLVE_SCALING_OPTIONS, lang);
     for (id, label, hint) in [DISTORTION_AWARE_BORDER, ROLLING_SHUTTER_GROUP, ROLLING_SHUTTER_READOUT].into_iter()
         .chain(ROLLING_SHUTTER_TOGGLES).chain(LENS_INFO_PARAMS) {
         relabel(param_set, id, label, hint, &[], lang);
@@ -197,6 +201,7 @@ define_params!(ParamHandler {
         VerticalSqueezeRatio  => vertical_squeeze_ratio:   ParamHandle<Int>,
         Language              => language:                 ParamHandle<Int>,
         LensProfileList       => lens_profile_list:        ParamHandle<Int>,
+        ResolveScaling        => resolve_scaling:          ParamHandle<Int>,
     ],
 
     get_string:  _s p    { Ok(p.get_value()?) },
@@ -404,6 +409,23 @@ fn uncropped_source_renderer_preserves_edges_and_corners() {
 }
 
 impl InstanceData {
+    /// How Resolve places the clip in the buffers: as chosen, or read from Resolve. Only Resolve's Edit and Color pages
+    /// hand the timeline; the Fusion page and other hosts hand the clip itself
+    fn host_scaling(&self) -> HostScaling {
+        if !self.plugin.fixed_output_size {
+            return HostScaling::Fit;
+        }
+        match self.params.get_i32(Params::ResolveScaling).unwrap_or(0) {
+            1 => HostScaling::Fit,
+            2 => HostScaling::Crop,
+            3 => HostScaling::Stretch,
+            _ => {
+                let source = self.source_media_path.get_value().unwrap_or_default();
+                crate::fuscript::resolve_scaling().and_then(|x| x.for_clip(&source)).unwrap_or(HostScaling::Fit)
+            }
+        }
+    }
+
     fn stab_manager(&mut self, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, output_rect: RectI, thumbnail: bool, loading_pending_video_file: bool) -> Result<Arc<StabilizationManager>> {
         /*let source_rect = self.source_clip.get_region_of_definition(0.0)?;
         let mut source_rect = RectI {
@@ -417,6 +439,8 @@ impl InstanceData {
         }
         let in_size = ((source_rect.x2 - source_rect.x1) as usize, (source_rect.y2 - source_rect.y1) as usize);*/
         let mut out_size = ((output_rect.x2 - output_rect.x1) as usize, (output_rect.y2 - output_rect.y1) as usize);
+        let scaling = self.host_scaling();
+        self.plugin.set_host_scaling(&mut self.params, manager_cache, scaling);
         if self.plugin.fixed_output_size {
             if thumbnail || out_size.0.max(out_size.1) < 320 {
                 if self.plugin.last_out_size != (0, 0) {
@@ -637,7 +661,8 @@ impl Execute for GyroflowPlugin {
                 let is_vegas = _plugin_context.get_host().get_name().as_deref().ok() == Some("com.vegascreativesoftware.vegas");
                 let input_rotation = instance_data.params.get_f64_at_time(Params::InputRotation, TimeType::Frame(time)).unwrap_or_default();
                 let keep_clip_frame = rolling_shutter_only || (!is_vegas && instance_data.plugin.keep_clip_frame(&instance_data.params, video_size, input_rotation, (out_size.0, out_size.1)));
-                let geometry = GyroflowPluginBase::render_geometry(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page, keep_clip_frame, true);
+                let scaling = if is_vegas { HostScaling::Fit } else { instance_data.plugin.host_scaling };
+                let geometry = GyroflowPluginBase::render_geometry_scaled(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page, keep_clip_frame, true, scaling);
                 // The output size has the aspect of what it's drawn into
                 let output_size = if is_vegas {
                     (instance_data.params.get_f64(Params::OutputWidth).unwrap_or_default() as usize, instance_data.params.get_f64(Params::OutputHeight).unwrap_or_default() as usize)
@@ -649,12 +674,20 @@ impl Execute for GyroflowPlugin {
                 }
                 let src_rect = if uncropped { None } else { Some(geometry.src_rect) };
                 // Of an anamorphic clip, only the part the timeline shows once de-squeezed (the output size has its aspect)
+                // The core draws inside the output buffer only: a clip filling it (scaled with crop) is drawn where the
+                // timeline shows it, inside it, or over all of it
+                let inside = |r: (isize, isize, usize, usize)| -> (usize, usize, usize, usize) {
+                    let (x0, y0) = (r.0.clamp(0, out_size.0 as isize), r.1.clamp(0, out_size.1 as isize));
+                    let x1 = (r.0 + r.2 as isize).clamp(x0, out_size.0 as isize);
+                    let y1 = (r.1 + r.3 as isize).clamp(y0, out_size.1 as isize);
+                    (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize)
+                };
                 let mut out_rect = if uncropped {
                     Some(GyroflowPluginBase::get_center_rect(out_size.0, out_size.1, src_size.0 as f64 / src_size.1.max(1) as f64))
                 } else if rolling_shutter_only || is_vegas {
-                    geometry.out_rect
+                    geometry.out_rect.map(inside)
                 } else {
-                    geometry.out_rect.map(|r| instance_data.plugin.timeline_window_rect(&instance_data.params, r))
+                    geometry.out_rect.map(|r| inside(instance_data.plugin.timeline_window_rect(&instance_data.params, r)))
                 };
 
                 let out_scale = output_image.get_render_scale()?;
@@ -765,7 +798,7 @@ impl Execute for GyroflowPlugin {
                 if let Some(buffers) = buffers {
                     let mut buffers = Buffers {
                         input:  BufferDescription { size: src_size, rect: src_rect,       data: buffers.0, rotation: input_rotation, texture_copy: buffers.2 },
-                        output: BufferDescription { size: out_size, rect: out_rect,       data: buffers.1, rotation: None,           texture_copy: buffers.2 }
+                        output: BufferDescription { size: out_size, rect: out_rect.map(|r| (r.0 as isize, r.1 as isize, r.2, r.3)), data: buffers.1, rotation: None, texture_copy: buffers.2 }
                     };
                     let (renderer, timestamp_us) = if uncropped {
                         // Resolve already positioned and rotated these source pixels. Fit the
@@ -865,6 +898,7 @@ impl Execute for GyroflowPlugin {
                         vertical_squeeze_ratio:   param_set.parameter("VerticalSqueezeRatio")?,
                         language:                 param_set.parameter("Language")?,
                         lens_profile_list:        param_set.parameter("LensProfileList")?,
+                        resolve_scaling:          param_set.parameter("ResolveScaling")?,
 
                         loaded_project:           param_set.parameter("LoadedProject")?,
                         loaded_lens:              param_set.parameter("LoadedLens")?,
@@ -901,6 +935,8 @@ impl Execute for GyroflowPlugin {
                         pixel_focal_ratio:           1.0,
                         // Resolve shows the timeline's part of the de-squeezed clip: stabilize to that
                         crop_to_timeline_window:     true,
+                        // Read from Resolve, or as chosen, at the first render (see `InstanceData::host_scaling`)
+                        host_scaling:                HostScaling::Fit,
                         has_motion:                  false,
                         keyframable_params: Arc::new(RwLock::new(KeyframableParams {
                             use_gyroflows_keyframes: param_set.parameter::<Bool>("UseGyroflowsKeyframes")?.get_value()?,
@@ -1110,6 +1146,7 @@ impl Execute for GyroflowPlugin {
                                 let follows_video_speed = id == "AdjustGroup"
                                     && matches!(&x, ParameterType::Slider { id: "VideoSpeed", .. });
                                 let follows_load_lens = matches!(&x, ParameterType::Button { id: "LoadLens", .. });
+                                let follows_vertical_stretch = matches!(&x, ParameterType::Slider { id: "InputVerticalStretch", .. });
                                 define_param(param_set, x, Some(id), lang)?;
                                 if follows_load_lens {
                                     let (name, label, hint) = LENS_PROFILE_LIST;
@@ -1121,6 +1158,17 @@ impl Execute for GyroflowPlugin {
                                     list.set_default(0)?;
                                     let _ = list.set_script_name(name);
                                     <Bool as RawSetter<_>>::set_at(&mut list, c"OfxParamPropAnimates".as_ptr(), 0, &false)?;
+                                }
+                                if follows_vertical_stretch {
+                                    let (name, label, hint) = RESOLVE_SCALING;
+                                    let mut scaling = param_set.param_define_choice(name)?;
+                                    scaling.set_parent(id)?;
+                                    scaling.set_label(lang.text(label))?;
+                                    scaling.set_hint(lang.text(hint))?;
+                                    scaling.set_choices(&RESOLVE_SCALING_OPTIONS.iter().map(|x| lang.text(x)).collect::<Vec<_>>())?;
+                                    scaling.set_default(0)?;
+                                    let _ = scaling.set_script_name(name);
+                                    <Bool as RawSetter<_>>::set_at(&mut scaling, c"OfxParamPropAnimates".as_ptr(), 0, &false)?;
                                 }
                                 if follows_video_speed {
                                     let mut border = param_set.param_define_boolean("DistortionAwareBorder")?;
