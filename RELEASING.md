@@ -95,6 +95,15 @@ Install the plugins from the draft's files and try them in Resolve or Premiere o
 
 Publishing checks that every required file is in the draft, asks you to confirm, then publishes the release as the latest. From then on, the app's Video editor plugins section offers it.
 
+### 5. Update the website
+
+The [Gyroflow Omni page](https://omnicinecontrol.com/gyroflow) lists the plugins' features and version. Its download buttons always point at the latest release, so they need no edit. The page lives in the sibling `OmniCineControl_Web` repo:
+
+- `site/config.mjs`: set `gyroflowPluginsVersion` to the new version.
+- `site/pages/gyroflow.mjs`: under the `plugins` product, add a point for each user-facing feature in this version's CHANGELOG entry, and reword points it changes. Keep them short and plain; fixes don't go there.
+
+Then build and deploy it as that repo's README says.
+
 ## Script options
 
 | Windows | Mac | Does |
