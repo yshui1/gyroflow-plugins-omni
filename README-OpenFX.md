@@ -3,7 +3,7 @@
 
 # Gyroflow (Omni) OpenFX plugin
 
-The Resolve library name is **Gyroflow (Omni)**. The long effect label includes version **1.0.0** for hosts that use it in the effect header. Package versions are changed only when explicitly requested.
+The Resolve library name is **Gyroflow (Omni)**. The long effect label includes version **1.1.0** for hosts that use it in the effect header. Package versions are changed only when explicitly requested.
 
 * Works with stabilization data exported with [gyroflow](http://gyroflow.xyz/)
 * Allows you to apply the stabilization right in your OpenFX-capable video editor
@@ -55,6 +55,8 @@ Use **Input horizontal stretch** in the plugin parameters to select a common ana
 **Input vertical stretch** uses the same preset dropdown and optional Custom slider as horizontal stretch, initialized from the profile's `input_vertical_stretch` on fresh lens/project loads. Values saved by the earlier slider-only build migrate automatically; switching between presets preserves the custom value. Both axes refer to recorded pixels before video rotation; manual edits are saved with the effect. For the Sony vertical 1.5x setup, use horizontal 1.0x and vertical 1.5x, with the existing 270-degree rotations. Either stretch axis enables anamorphic framing.
 
 The border guide is a centered rectangle in recorded source pixels. It accounts for both stretch axes and quarter-turn video rotation, cropping width or height to match the timeline after desqueeze. At 3240x3840 output, the border guide covers the full 3840x2160 recorded frame; stabilization may still zoom to cover motion. Apply desqueeze separately in Resolve. OFX always retains the recorded source dimensions when locating the clip in Resolve's buffers. It does not enlarge them by the profile stretch factors; this prevents side bars from being sampled as video. Quarter-turn processing also compensates the camera calibration's unequal focal axes in the internal output aspect, preserving squeezed pixel proportions. Resolve handles the final desqueeze.
+
+**Resolve scaling** tells the plugin how Resolve places the clip in the timeline: the project's *Mismatched resolution files* setting, or the clip's own *Scaling* in the Inspector. **Auto** reads it from Resolve (Resolve Studio, with *Preferences -> General -> External scripting using* set to *Local*) and falls back to *Scale entire image to fit*. Fitted, a clip that is still narrower than the timeline after the de-squeeze is shown whole, pillarboxed. Scaled with crop, the clip fills the buffer and the plugin reads only the part inside it.
 
 ### Export `.gyroflow` file in the Gyroflow app
 

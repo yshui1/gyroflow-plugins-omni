@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
+
+- OpenFX in Resolve: added **Resolve scaling** (Auto, Scale entire image to fit, Scale full frame with crop, Stretch frame to all corners). Auto reads the timeline's Mismatched resolution files setting and the clip's own Inspector Scaling through fuscript every few seconds (Resolve Studio with external scripting set to Local), and uses Fit when it can't. With crop, the clip fills Resolve's buffer and reaches past it; the plugin used to take the middle of the buffer for the whole clip there, so the lens and gyro were applied to the wrong pixels. It now maps the whole clip, reads the part inside the buffer, and keeps the auto zoom inside that part (the core's new `source_window`): with the zoom fitted to the whole frame, shake pulled rows Resolve had cropped into view as a band at the edge. This needs Gyroflow Omni's core (`gyroflow-omni` branch `CropSourceRect`), whose kernels read a source rect that reaches outside the input buffer.
+- OpenFX: fixed anamorphic clips that, de-squeezed, are still narrower than the timeline (a 1.55x 4992x3328 clip, 2.325:1, in a 5184x2160 timeline). Fitted, Resolve shows all of such a clip, pillarboxed, but the plugin cut its height to the timeline's aspect: thin black bands at the top and bottom and a zoom fitted to the wrong window. The timeline window now follows how Resolve places the clip and stretches it.
+- The plugins now build on Gyroflow Omni's core (`yshui1/gyroflow-omni`, branch `CropSourceRect`) instead of upstream Gyroflow `eb695f0`: upstream 1.7.1 plus Omni's core changes.
+
+## 1.0.0
 
 - Gyroflow (Omni) now has its own version line, starting at **1.0.0** for the OpenFX, Adobe and frei0r plugins (the OpenFX effect label reads `Gyroflow (Omni) 1.0.0`). Releases are published at `yshui1/gyroflow-plugins-omni`, which is where the Gyroflow (Omni) app installs and checks plugin updates from. The OpenFX descriptor version and identifier `xyz.gyroflow.omni` are unchanged, so saved Resolve projects keep loading.
 - OpenFX: added **Generic profile**, an uncalibrated lens built from a focal length. It has a Use generic profile switch (off by default), Lens focal (mm), Sensor width (mm), and typical or set corner distortion. It works on video clips, SIGMA fp CinemaDNG takes and projects. When on, it replaces the clip's lens and any loaded lens profile. While it's off, focal length and sensor width are filled in from the clip's metadata (Sony, SIGMA fp). Checked against a calibrated zoom profile on Sony A9III clips at 17.5–38.7 mm: the focal length is within 1 %. The Rolling Shutter group now starts collapsed.

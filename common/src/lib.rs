@@ -92,6 +92,7 @@ pub enum Params {
     DistortionAwareBorder,
     Language,
     LensProfileList,
+    ResolveScaling,
     ManualLensGroup, ManualLensGroupEnd,
     ManualLens,
     ManualFocalLength,
@@ -376,6 +377,11 @@ impl GyroflowPluginBase {
     /// whole output buffer. Hosts with top-down buffers pass `framebuffer_inverted = false` and get the rotation the kernel
     /// needs for them, which is the other way around (InputRotation is a turn of the image as seen on screen)
     pub fn render_geometry(video_size: (usize, usize), input_rotation: f64, src_size: (usize, usize), out_size: (usize, usize), clip_sized_input: bool, keep_clip_frame: bool, framebuffer_inverted: bool) -> RenderGeometry {
+        Self::render_geometry_scaled(video_size, input_rotation, src_size, out_size, clip_sized_input, keep_clip_frame, framebuffer_inverted, HostScaling::Fit)
+    }
+    /// `render_geometry` for a host that places the clip in its buffers by `scaling`. Fit leaves a clip within 0.1
+    /// of the buffer's aspect over all of it (see `get_center_rect`)
+    pub fn render_geometry_scaled(video_size: (usize, usize), input_rotation: f64, src_size: (usize, usize), out_size: (usize, usize), clip_sized_input: bool, keep_clip_frame: bool, framebuffer_inverted: bool, scaling: HostScaling) -> RenderGeometry {
         let mut input_rotation = input_rotation;
         if clip_sized_input && Self::is_quarter_turn(input_rotation) && video_size.0 != video_size.1 && src_size.0 > 0 && src_size.1 > 0 {
             let ratio = |s: (usize, usize)| s.0 as f64 / s.1 as f64;
@@ -386,11 +392,15 @@ impl GyroflowPluginBase {
         }
         let clip_size = Self::rotated_size(video_size, input_rotation);
         let clip_ratio = clip_size.0 as f64 / clip_size.1.max(1) as f64;
+        let rect = |w: usize, h: usize| match scaling {
+            HostScaling::Fit => { let r = Self::get_center_rect(w, h, clip_ratio); (r.0 as isize, r.1 as isize, r.2, r.3) }
+            _ => scaling.clip_rect(w, h, clip_ratio),
+        };
         RenderGeometry {
             input_rotation,
             kernel_rotation: if framebuffer_inverted { input_rotation } else { -input_rotation },
-            src_rect: Self::get_center_rect(src_size.0, src_size.1, clip_ratio),
-            out_rect: if keep_clip_frame { Some(Self::get_center_rect(out_size.0, out_size.1, clip_ratio)) } else { None },
+            src_rect: rect(src_size.0, src_size.1),
+            out_rect: if keep_clip_frame { Some(rect(out_size.0, out_size.1)) } else { None },
         }
     }
 
@@ -594,10 +604,47 @@ pub struct RenderGeometry {
     pub input_rotation: f64,
     /// The rotation to give the input buffer
     pub kernel_rotation: f64,
-    /// Where the clip is in the input buffer
-    pub src_rect: (usize, usize, usize, usize),
-    /// Where the stabilized image goes in the output buffer, `None` for all of it
-    pub out_rect: Option<(usize, usize, usize, usize)>,
+    /// Where the clip is in the input buffer. Scaled to fill it (`HostScaling::Crop`), it reaches outside it
+    pub src_rect: (isize, isize, usize, usize),
+    /// Where the stabilized image goes in the output buffer, `None` for all of it. Like `src_rect`, it can reach outside
+    /// it: `GyroflowPluginBaseInstance::timeline_window_rect` gives the part to draw
+    pub out_rect: Option<(isize, isize, usize, usize)>,
+}
+
+/// How the host fits a clip of another aspect in its buffer (Resolve's "Mismatched resolution files" setting, or the
+/// clip's own Scaling). The clip is centered either way
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostScaling {
+    /// Scaled to fit, letterboxed or pillarboxed: the whole clip is in the buffer
+    #[default]
+    Fit,
+    /// Scaled to fill the buffer, the rest is cropped
+    Crop,
+    /// Stretched to the buffer's aspect
+    Stretch,
+}
+impl HostScaling {
+    /// From Resolve's `timelineInputResMismatchBehavior`. Center crop with no resizing isn't one: where the clip
+    /// lands depends on its size in canonical pixels, which a render scale doesn't keep
+    pub fn from_resolve_setting(setting: &str) -> Option<Self> {
+        match setting.trim() {
+            "scaleToFit" => Some(Self::Fit),
+            "scaleToCrop" => Some(Self::Crop),
+            "stretch" => Some(Self::Stretch),
+            _ => None,
+        }
+    }
+    /// The clip of `clip_ratio` (width / height) in a `width` x `height` buffer, centered
+    pub fn clip_rect(self, width: usize, height: usize, clip_ratio: f64) -> (isize, isize, usize, usize) {
+        let (w, h) = (width as f64, height as f64);
+        let (rw, rh) = match self {
+            Self::Stretch => return (0, 0, width, height),
+            Self::Fit  => if w / h > clip_ratio { (h * clip_ratio, h) } else { (w, w / clip_ratio) },
+            Self::Crop => if w / h > clip_ratio { (w, w / clip_ratio) } else { (h * clip_ratio, h) },
+        };
+        let (rw, rh) = (rw.round().max(1.0) as usize, rh.round().max(1.0) as usize);
+        ((width as isize - rw as isize) / 2, (height as isize - rh as isize) / 2, rw, rh)
+    }
 }
 
 pub enum ParameterType {
@@ -741,6 +788,8 @@ pub struct GyroflowPluginBaseInstance {
     /// Anamorphic clips are stabilized to the part of the clip the timeline shows once de-squeezed after the effect
     /// (`timeline_window`), drawn into that part of the clip's rect. For hosts that pass the output rect (OpenFX)
     pub crop_to_timeline_window: bool,
+    /// How the host places the clip in its buffers, before the effect and, de-squeezing it, after (see `squeeze_region`)
+    pub host_scaling: HostScaling,
 
     pub opencl_disabled: bool,
 }
@@ -766,6 +815,7 @@ impl Clone for GyroflowPluginBaseInstance {
             last_out_size:                  self.last_out_size,
             pixel_focal_ratio:              self.pixel_focal_ratio,
             crop_to_timeline_window:        self.crop_to_timeline_window,
+            host_scaling:                   self.host_scaling,
             keyframable_params:             Arc::new(RwLock::new(self.keyframable_params.read().clone())),
         }
     }
@@ -792,6 +842,7 @@ impl Default for GyroflowPluginBaseInstance {
             last_out_size:                  (0, 0),
             pixel_focal_ratio:              1.0,
             crop_to_timeline_window:        false,
+            host_scaling:                   HostScaling::Fit,
             keyframable_params: Arc::new(RwLock::new(KeyframableParams {
                 use_gyroflows_keyframes:  false, // TODO param_set.parameter::<Bool>("UseGyroflowsKeyframes")?.get_value()?,
                 cached_keyframes:         KeyframeManager::default()
@@ -841,9 +892,10 @@ impl GyroflowPluginBaseInstance {
         self.update_squeeze_border(params);
     }
 
-    /// Size in recorded pixels of the centered region of the clip that, de-squeezed and turned by Rotation, has the
-    /// timeline's aspect: what the timeline shows of the clip once it's de-squeezed after the effect. `None` without
-    /// an anamorphic stretch, or before the clip and timeline sizes are known
+    /// Size in recorded pixels of the centered region of the clip the timeline shows once it's de-squeezed after the
+    /// effect (see `visible_region`): de-squeezed and turned by Rotation, a clip still narrower than a timeline it's
+    /// fitted to is shown whole, pillarboxed. `None` without an anamorphic stretch, or before the clip and timeline
+    /// sizes are known
     fn squeeze_region(&self, params: &dyn GyroflowPluginParams) -> Option<(f64, f64)> {
         let squeeze = GyroflowPluginBase::get_squeeze(params);
         let vertical_stretch = GyroflowPluginBase::get_vertical_stretch(params);
@@ -854,10 +906,24 @@ impl GyroflowPluginBaseInstance {
         // Undo the output quarter turn, then undo the desqueeze. The result is in recorded coordinates, not host buffers
         let rotation = params.get_f64(Params::Rotation).unwrap_or_default();
         let timeline_aspect = if GyroflowPluginBase::is_quarter_turn(rotation) { tl_h / tl_w } else { tl_w / tl_h };
-        let source_aspect = timeline_aspect * vertical_stretch / squeeze;
-        let region_w = (clip_h * source_aspect).min(clip_w);
-        let region_h = (region_w / source_aspect).min(clip_h);
-        Some((region_w, region_h))
+        Some(Self::visible_region((clip_w, clip_h), timeline_aspect, (squeeze, vertical_stretch), self.host_scaling))
+    }
+
+    /// What a timeline of `timeline_aspect` (turned to the clip's orientation) shows of a `clip`, in its pixels: the
+    /// host places the clip there by `scaling`, then the de-squeeze stretches that picture by `stretch` (x, y) about
+    /// its center, cropped to the timeline
+    pub fn visible_region(clip: (f64, f64), timeline_aspect: f64, stretch: (f64, f64), scaling: HostScaling) -> (f64, f64) {
+        let (clip_w, clip_h) = clip;
+        let clip_aspect = clip_w / clip_h;
+        // The clip's size in the timeline, in timeline heights
+        let (w, h) = match scaling {
+            HostScaling::Fit     => { let s = (timeline_aspect / clip_aspect).min(1.0); (clip_aspect * s, s) }
+            HostScaling::Crop    => { let s = (timeline_aspect / clip_aspect).max(1.0); (clip_aspect * s, s) }
+            HostScaling::Stretch => (timeline_aspect, 1.0),
+        };
+        let fw = (timeline_aspect / (w * stretch.0)).min(1.0);
+        let fh = (1.0 / (h * stretch.1)).min(1.0);
+        (clip_w * fw, clip_h * fh)
     }
 
     /// The timeline window (`squeeze_region`) as fractions of the clip frame's width and height after Rotation, when
@@ -873,12 +939,12 @@ impl GyroflowPluginBaseInstance {
 
     /// The centered part of `rect`, the clip in the output buffer, the stabilized image is drawn into
     /// (`timeline_window`), or all of it
-    pub fn timeline_window_rect(&self, params: &dyn GyroflowPluginParams, rect: (usize, usize, usize, usize)) -> (usize, usize, usize, usize) {
+    pub fn timeline_window_rect(&self, params: &dyn GyroflowPluginParams, rect: (isize, isize, usize, usize)) -> (isize, isize, usize, usize) {
         let Some((fw, fh)) = self.timeline_window(params) else { return rect; };
         let (x, y, w, h) = rect;
         let ww = ((w as f64 * fw).round() as usize).clamp(1, w.max(1));
         let wh = ((h as f64 * fh).round() as usize).clamp(1, h.max(1));
-        (x + (w - ww) / 2, y + (h - wh) / 2, ww, wh)
+        (x + ((w - ww) / 2) as isize, y + ((h - wh) / 2) as isize, ww, wh)
     }
 
     /// Centered source-pixel crop that de-squeezes and turns to the timeline
@@ -904,6 +970,33 @@ impl GyroflowPluginBaseInstance {
         }
     }
 
+    /// The part of the recorded frame in the host's input buffer, as fractions of it (x, y, w, h): with the clip scaled
+    /// to fill the buffer, the rest is cropped and the zoom must keep the image inside what's left (the core's
+    /// `source_window`). `None` when the buffer holds all of it
+    pub fn source_window(&self, params: &dyn GyroflowPluginParams, video_size: (usize, usize), buffer: (usize, usize)) -> Option<(f64, f64, f64, f64)> {
+        if self.host_scaling != HostScaling::Crop || !self.fixed_output_size { return None; }
+        if video_size.0 == 0 || video_size.1 == 0 || buffer.0 == 0 || buffer.1 == 0 { return None; }
+        let input_rotation = params.get_f64(Params::InputRotation).unwrap_or_default();
+        let geometry = GyroflowPluginBase::render_geometry_scaled(video_size, input_rotation, buffer, buffer, false, false, true, HostScaling::Crop);
+        let (x, y, w, h) = geometry.src_rect;
+        let (fw, fh) = ((buffer.0 as f64 / w as f64).min(1.0), (buffer.1 as f64 / h as f64).min(1.0));
+        if fw >= 0.999 && fh >= 0.999 { return None; }
+        let (fx, fy) = ((-x as f64 / w as f64).max(0.0), (-y as f64 / h as f64).max(0.0));
+        // In the recorded frame: the buffer holds the clip turned by the input rotation (centered, so a flip doesn't matter)
+        Some(if GyroflowPluginBase::is_quarter_turn(geometry.input_rotation) { (fy, fx, fh, fw) } else { (fx, fy, fw, fh) })
+    }
+
+    /// Sets how the host places the clip in its buffers (`host_scaling`). A change moves the timeline window, so the
+    /// crop guide is published again and the stabilization fitted to it anew
+    pub fn set_host_scaling(&mut self, params: &mut dyn GyroflowPluginParams, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, scaling: HostScaling) -> bool {
+        if self.host_scaling == scaling { return false; }
+        log::info!("Host scaling: {:?} -> {scaling:?}", self.host_scaling);
+        self.host_scaling = scaling;
+        self.update_squeeze_border(params);
+        self.clear_stab(manager_cache);
+        true
+    }
+
     /// Whether the stabilized image is drawn where the clip is, at its aspect (see `GyroflowPluginBase::render_geometry`):
     /// when asked to with "Don't draw outside source clip", and for a vertical clip in a horizontal timeline the plugin
     /// can't resize. Filling the timeline is what a 4:3 clip in a 16:9 timeline or a horizontal clip in a vertical one is
@@ -911,6 +1004,10 @@ impl GyroflowPluginBaseInstance {
     pub fn keep_clip_frame(&self, params: &dyn GyroflowPluginParams, video_size: (usize, usize), input_rotation: f64, out_size: (usize, usize)) -> bool {
         if GyroflowPluginBase::get_squeeze(params) > 1.001 || GyroflowPluginBase::get_vertical_stretch(params) > 1.001 {
             return true;
+        }
+        // Filling the buffer, the clip is all of it: drawn where it is, the image would reach outside it
+        if self.host_scaling != HostScaling::Fit {
+            return false;
         }
         if params.get_bool(Params::DontDrawOutside).unwrap_or_default() {
             return true;
@@ -1425,6 +1522,10 @@ impl GyroflowPluginBaseInstance {
         // The video rotation from the parameter, which the host restores with the project, and the output size fitted to
         // it, for the output buffer of the last render that wasn't a thumbnail
         self.apply_rotation(params, stab, if self.last_out_size != (0, 0) { self.last_out_size } else { out_size });
+        // The timeline's size, not a thumbnail's: the input buffer of the renders that count
+        let buffer = if self.timeline_size != (0, 0) { self.timeline_size } else if self.last_out_size != (0, 0) { self.last_out_size } else { out_size };
+        let video_size = stab.params.read().size;
+        stab.set_source_window(self.source_window(params, video_size, buffer));
 
         let use_gyroflows_keyframes = params.get_bool(Params::UseGyroflowsKeyframes).unwrap_or_default();
         if !self.ever_changed {
@@ -1520,7 +1621,8 @@ impl GyroflowPluginBaseInstance {
     pub fn update_timeline_size(&mut self, params: &dyn GyroflowPluginParams, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, size: (usize, usize)) {
         let window = self.timeline_window(params);
         self.timeline_size = size;
-        if self.timeline_window(params) != window {
+        // Scaled to fill the timeline, the part of the clip in its buffer (`source_window`) follows its size too
+        if self.timeline_window(params) != window || self.host_scaling == HostScaling::Crop {
             // Both the output aspect and the cached zoom-limit values depend on the window.
             self.clear_stab(manager_cache);
         }
@@ -2593,10 +2695,19 @@ mod tests {
             timeline_size: (1920, 1080),
             ..Default::default()
         };
+        // Fitted to the 16:9 timeline the 8:3 clip is letterboxed; de-squeezed, the timeline shows 2/3 of its width
+        inst.update_squeeze_border(&mut params);
+        let border: serde_json::Value = serde_json::from_str(&params.get_string(Params::SqueezeBorder).unwrap()).unwrap();
+        assert_eq!(border["w"], 3840.0);
+        assert_eq!(border["x"], 960.0);
+        assert_eq!(border["h"], 2160.0);
+        // Scaled to fill its height, 4/9 of it
+        inst.host_scaling = HostScaling::Crop;
         inst.update_squeeze_border(&mut params);
         let border: serde_json::Value = serde_json::from_str(&params.get_string(Params::SqueezeBorder).unwrap()).unwrap();
         assert_eq!(border["w"], 2560.0);
         assert_eq!(border["x"], 1600.0);
+        inst.host_scaling = HostScaling::Fit;
 
         // Rendering setup must preserve a subsequent manual override.
         params.set_i32(Params::SqueezeRatio, 10).unwrap();
@@ -2772,7 +2883,7 @@ mod tests {
                     // buffer. A source-rectangle error samples those bars as video.
                     let size = (timeline.0 / 10, timeline.1 / 10, timeline.0 / 10 * 4);
                     let geometry = GyroflowPluginBase::render_geometry((3840, 2160), rotation, (size.0, size.1), (size.0, size.1), false, true, true);
-                    let (x, y, w, h) = geometry.src_rect;
+                    let (x, y, w, h) = geometry.src_rect; let (x, y) = (x as usize, y as usize);
                     let mut input = vec![0u8; size.2 * size.1];
                     for row in y..y + h {
                         input[row * size.2 + x * 4..row * size.2 + (x + w) * 4].fill(255);
@@ -2793,6 +2904,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cpu_reads_a_clip_scaled_to_fill_the_buffer() {
+        // A 16:9 clip scaled to fill a 2.4:1 timeline (Resolve's "Scale full frame with crop"): its rect in the buffer
+        // reaches above and below it. The core maps the whole rect and reads only the rows inside the buffer
+        let mut params = params();
+        params.set_f64(Params::Fov, 1.0).unwrap();
+        params.set_i32(Params::Interpolation, 2).unwrap();
+        params.set_bool(Params::IncludeProjectData, true).unwrap();
+        params.set_string(Params::ProjectData, &serde_json::json!({
+            "version": 4,
+            "video_info": { "width": 3840, "height": 2160, "rotation": 0.0, "fps": 24.0, "duration_ms": 1000.0, "num_frames": 24 },
+            "calibration_data": serde_json::from_str::<serde_json::Value>(include_str!("../tests/fixtures/sony_aivascope_1_5x.json")).unwrap(),
+        }).to_string()).unwrap();
+        let mut inst = GyroflowPluginBaseInstance { fixed_output_size: true, framebuffer_inverted: true, anamorphic_adjust_size: false, reload_values_from_project: true, ..Default::default() };
+        let stab = inst.stab_manager(&mut params, &cache(), (5184, 2160), false).unwrap();
+        stab.set_output_size(3840, 2160);
+        let size = (518, 216, 518 * 4);
+        let geometry = GyroflowPluginBase::render_geometry_scaled((3840, 2160), 0.0, (size.0, size.1), (size.0, size.1), false, true, true, HostScaling::Crop);
+        assert_eq!(geometry.src_rect, (0, -37, 518, 291));
+        // The top half of the buffer white, the bottom black
+        let mut input = vec![0u8; size.2 * size.1];
+        input[..size.2 * size.1 / 2].fill(255);
+        let mut output = vec![0u8; input.len()];
+        stab.stabilization.write().set_device(-1);
+        stab.process_pixels::<RGBA8>(0, None, &mut Buffers {
+            input: BufferDescription { size, rect: Some(geometry.src_rect), rotation: Some(geometry.kernel_rotation as f32), data: BufferSource::Cpu { buffer: &mut input }, texture_copy: false },
+            output: BufferDescription { size, rect: geometry.out_rect, data: BufferSource::Cpu { buffer: &mut output }, ..Default::default() },
+        }).unwrap();
+        // Drawn back into the same rect, each row lands where it was: no squash, no rows of the bars or past the buffer
+        let at = |row: usize, col: usize| output[row * size.2 + col * 4];
+        for col in [20, size.0 / 2, size.0 - 20] {
+            for row in 4..size.1 / 2 - 4 { assert!(at(row, col) > 240, "white row {row} at {col}: {}", at(row, col)); }
+            for row in size.1 / 2 + 4..size.1 - 4 { assert!(at(row, col) < 15, "black row {row} at {col}: {}", at(row, col)); }
+        }
+    }
+
+    #[test]
+    fn zoom_fits_the_part_of_a_cropped_clip_in_the_buffer() {
+        // The 1.5x Sony clip, 3840x2160 recorded, scaled to fill a 5184x2160 timeline and de-squeezed after: the buffer
+        // holds rows 280..1880 (1600 of them) and the timeline shows 2560x1600 of the clip. Without motion the zoom
+        // lands on that window, not on the whole frame, whose rows outside the buffer Resolve cropped
+        let fov_for = |scaling: HostScaling| {
+            let mut params = params();
+            params.set_i32(Params::Interpolation, 2).unwrap();
+            params.set_bool(Params::IncludeProjectData, true).unwrap();
+            params.set_string(Params::ProjectData, &serde_json::json!({
+                "version": 4,
+                "video_info": { "width": 3840, "height": 2160, "rotation": 0.0, "fps": 24.0, "duration_ms": 1000.0, "num_frames": 24 },
+                "calibration_data": serde_json::from_str::<serde_json::Value>(include_str!("../tests/fixtures/sony_aivascope_1_5x.json")).unwrap(),
+            }).to_string()).unwrap();
+            let mut inst = GyroflowPluginBaseInstance { fixed_output_size: true, framebuffer_inverted: true, anamorphic_adjust_size: false, reload_values_from_project: true,
+                crop_to_timeline_window: true, host_scaling: scaling, timeline_size: (5184, 2160), ..Default::default() };
+            let stab = inst.stab_manager(&mut params, &cache(), (5184, 2160), false).unwrap();
+            assert_eq!(GyroflowPluginBase::get_squeeze(&params), 1.5);
+            let window = inst.source_window(&params, (3840, 2160), (5184, 2160));
+            assert_eq!(stab.params.read().source_window, window);
+            stab.recompute_blocking();
+            let p = stab.params.read();
+            (p.output_size, p.fovs.first().copied().unwrap_or(1.0), window)
+        };
+        let (output, fov, window) = fov_for(HostScaling::Crop);
+        let band = 2160.0 / (5184.0 / 3840.0 * 2160.0);
+        assert!(window.is_some_and(|w| (w.3 - band).abs() < 1e-3), "{window:?}");
+        // The window's aspect, 2560x1600; fitted in the band of rows by its height, the core's fov (of the frame's width) is 2/3
+        assert!((output.0 as f64 / output.1 as f64 - 1.6).abs() < 0.01, "{output:?}");
+        assert!((fov - 2.0 / 3.0).abs() < 0.01, "fov {fov}");
+        // Fitted, the whole frame is there: the 16:9 clip, de-squeezed, overflows the timeline's width only, and the
+        // zoom fits that window, all of the frame's height, 90% of its width
+        let (_, fov_fit, window_fit) = fov_for(HostScaling::Fit);
+        assert_eq!(window_fit, None);
+        assert!((fov_fit - 0.9).abs() < 0.01, "fov {fov_fit}");
     }
 
     #[test]
@@ -2824,6 +3008,70 @@ mod tests {
         let inst = GyroflowPluginBaseInstance { crop_to_timeline_window: false, ..inst };
         assert_eq!(inst.timeline_window(&hparams), None);
         assert_eq!(inst.output_size_for(&hparams, (3840, 2160), 0.0, (1920, 1080)), (3840, 2160));
+    }
+
+    #[test]
+    fn anamorphic_window_follows_the_host_scaling() {
+        // Sony FX5 with a 1.55x lens: 4992x3328 recorded (1.5:1), 7738x3328 de-squeezed (2.325:1), in a 5184x2160 timeline
+        let mut params = params();
+        params.set_i32(Params::SqueezeRatio, 10).unwrap();
+        params.set_f64(Params::CustomSqueezeRatio, 1.55).unwrap();
+        let mut inst = GyroflowPluginBaseInstance { original_video_size: (4992, 3328), timeline_size: (5184, 2160), fixed_output_size: true, crop_to_timeline_window: true, ..Default::default() };
+
+        // Fitted, the clip is pillarboxed at 3240x2160 before the effect and 5022x2160 after the de-squeeze: still
+        // narrower than the timeline, so all of it is shown, none of its height is cut
+        let geometry = GyroflowPluginBase::render_geometry_scaled((4992, 3328), 0.0, (5184, 2160), (5184, 2160), false, true, true, HostScaling::Fit);
+        assert_eq!(geometry.src_rect, (972, 0, 3240, 2160));
+        assert_eq!(inst.timeline_window(&params), None);
+        assert_eq!(inst.timeline_window_rect(&params, geometry.out_rect.unwrap()), (972, 0, 3240, 2160));
+        assert_eq!(inst.output_size_for(&params, (4992, 3328), 0.0, (5184, 2160)), (4992, 3328));
+
+        // Scaled to fill, the clip is 5184x3456 before the effect, 648 rows above and below the buffer: the core maps
+        // all of it and reads the rows inside. The de-squeeze widens that to 8035, of which the timeline shows 5184
+        let geometry = GyroflowPluginBase::render_geometry_scaled((4992, 3328), 0.0, (5184, 2160), (5184, 2160), false, true, true, HostScaling::Crop);
+        assert_eq!(geometry.src_rect, (0, -648, 5184, 3456));
+        assert_eq!(geometry.out_rect, Some((0, -648, 5184, 3456)));
+        assert!(inst.set_host_scaling(&mut params, &Mutex::new(LruCache::new(std::num::NonZeroUsize::new(1).unwrap())), HostScaling::Crop));
+        let (fw, fh) = inst.timeline_window(&params).unwrap();
+        assert!((fw - 2160.0 * 2.4 / (3456.0 * 1.5 * 1.55)).abs() < 1e-9 && (fh - 2160.0 / 3456.0).abs() < 1e-9, "{fw} {fh}");
+        // The window is inside the buffer, where the stabilized image is drawn
+        assert_eq!(inst.timeline_window_rect(&params, geometry.out_rect.unwrap()), (919, 0, 3345, 2160));
+        assert_eq!(inst.output_size_for(&params, (4992, 3328), 0.0, (5184, 2160)), (3221, 2080));
+
+        // Of the clip only rows 648..2808 of 3456 are in the buffer: the zoom must keep the image inside them
+        assert_eq!(inst.source_window(&params, (4992, 3328), (5184, 2160)), Some((0.0, 0.1875, 1.0, 0.625)));
+        // Turned upright in the buffer, its cropped columns are the recorded rows
+        params.set_f64(Params::InputRotation, 90.0).unwrap();
+        assert_eq!(inst.source_window(&params, (4992, 3328), (2160, 5184)), Some((0.0, 0.1875, 1.0, 0.625)));
+        params.set_f64(Params::InputRotation, 0.0).unwrap();
+        // The whole clip in the buffer
+        inst.host_scaling = HostScaling::Fit;
+        assert_eq!(inst.source_window(&params, (4992, 3328), (5184, 2160)), None);
+        inst.host_scaling = HostScaling::Crop;
+
+        // Stretched to the timeline, then de-squeezed: the middle 1/1.55 of the width
+        inst.host_scaling = HostScaling::Stretch;
+        let (fw, fh) = inst.timeline_window(&params).unwrap();
+        assert!((fw - 1.0 / 1.55).abs() < 1e-9 && fh == 1.0, "{fw} {fh}");
+        let geometry = GyroflowPluginBase::render_geometry_scaled((4992, 3328), 0.0, (5184, 2160), (5184, 2160), false, true, true, HostScaling::Stretch);
+        assert_eq!(geometry.src_rect, (0, 0, 5184, 2160));
+
+        // Without a squeeze, a clip filling the buffer is drawn over all of it
+        let plain = self::params();
+        inst.host_scaling = HostScaling::Crop;
+        assert!(!inst.keep_clip_frame(&plain, (4992, 3328), 0.0, (5184, 2160)));
+        assert_eq!(inst.output_size_for(&plain, (4992, 3328), 0.0, (5184, 2160)), (5184, 2160));
+    }
+
+    #[test]
+    fn resolve_scaling_setting_names() {
+        assert_eq!(HostScaling::from_resolve_setting("scaleToFit"), Some(HostScaling::Fit));
+        assert_eq!(HostScaling::from_resolve_setting("scaleToCrop"), Some(HostScaling::Crop));
+        assert_eq!(HostScaling::from_resolve_setting("stretch"), Some(HostScaling::Stretch));
+        assert_eq!(HostScaling::from_resolve_setting("centerCrop"), None);
+        // A wider clip is letterboxed or, filling, loses its sides
+        assert_eq!(HostScaling::Fit.clip_rect(1920, 1080, 2.4), (0, 140, 1920, 800));
+        assert_eq!(HostScaling::Crop.clip_rect(1920, 1080, 2.4), (-336, 0, 2592, 1080));
     }
 
     #[test]
@@ -2898,7 +3146,7 @@ mod tests {
         assert_eq!(GyroflowPluginBase::get_vertical_stretch(&params), 1.5);
         let geometry = GyroflowPluginBase::render_geometry((3840, 2160), 270.0, (324, 384), (324, 384), false, true, true);
         let size = (324, 384, 324 * 4);
-        let (x, y, w, h) = geometry.src_rect;
+        let (x, y, w, h) = geometry.src_rect; let (x, y) = (x as usize, y as usize);
         let mut input = vec![0u8; size.2 * size.1];
         for row in y..y + h {
             input[row * size.2 + x * 4..row * size.2 + (x + w) * 4].fill(255);
@@ -2945,9 +3193,15 @@ mod tests {
             inst.timeline_size = (1080, 1920);
             inst.update_squeeze_border(&mut params);
             assert_border(&params, [0.0, 360.0, 3840.0, 1440.0]);
+            // Upright in a horizontal timeline, the clip is pillarboxed and still is de-squeezed: all of it is shown
             inst.timeline_size = (1920, 1080);
             inst.update_squeeze_border(&mut params);
-            assert_border(&params, [1008.75, 0.0, 1822.5, 2160.0]);
+            assert_border(&params, [0.0, 0.0, 3840.0, 2160.0]);
+            // Scaled to fill the timeline's width, 81/256 of the turned clip's height is shown, and stretched, 2/3 of its width
+            inst.host_scaling = HostScaling::Crop;
+            inst.update_squeeze_border(&mut params);
+            assert_border(&params, [1312.5, 360.0, 1215.0, 1440.0]);
+            inst.host_scaling = HostScaling::Fit;
         }
         for rotation in [0.0, 180.0] {
             params.set_f64(Params::Rotation, rotation).unwrap();
