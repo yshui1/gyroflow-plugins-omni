@@ -191,6 +191,7 @@ define_params!(ParamHandler {
         ManualFocalLength     => manual_focal_length:      ParamHandle<Double>,
         ManualSensorWidth     => manual_sensor_width:      ParamHandle<Double>,
         ManualDistortion      => manual_distortion:        ParamHandle<Double>,
+        ManualCustomSqueeze   => manual_custom_squeeze:    ParamHandle<Double>,
         //FusionStartFrame      => fusion_start_frame:       ParamHandle<Double>,
     ],
     i32s: [
@@ -202,6 +203,8 @@ define_params!(ParamHandler {
         Language              => language:                 ParamHandle<Int>,
         LensProfileList       => lens_profile_list:        ParamHandle<Int>,
         ResolveScaling        => resolve_scaling:          ParamHandle<Int>,
+        ManualSqueeze         => manual_squeeze:           ParamHandle<Int>,
+        ManualSqueezeDirection=> manual_squeeze_direction: ParamHandle<Int>,
     ],
 
     get_string:  _s p    { Ok(p.get_value()?) },
@@ -876,6 +879,9 @@ impl Execute for GyroflowPlugin {
                         manual_sensor_width:       param_set.parameter("ManualSensorWidth")?,
                         manual_distortion_auto:    param_set.parameter("ManualDistortionAuto")?,
                         manual_distortion:         param_set.parameter("ManualDistortion")?,
+                        manual_squeeze:            param_set.parameter("ManualSqueeze")?,
+                        manual_custom_squeeze:     param_set.parameter("ManualCustomSqueeze")?,
+                        manual_squeeze_direction:  param_set.parameter("ManualSqueezeDirection")?,
                         rolling_shutter_readout: param_set.parameter("RollingShutterReadout")?,
                         horizon_lock_amount:      param_set.parameter("HorizonLockAmount")?,
                         horizon_lock_roll:        param_set.parameter("HorizonLockRoll")?,

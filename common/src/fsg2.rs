@@ -372,6 +372,9 @@ pub struct Options {
     /// With it, the corner distortion of that lens against an ideal one (a
     /// fraction); None = the typical one for the focal length.
     pub manual_corner: Option<f64>,
+    /// The anamorphic squeeze of that lens (1 or 0 = spherical) and its axis on the sensor
+    pub squeeze: f64,
+    pub direction: gyroflow_core::generic_lens::SqueezeDirection,
 }
 
 #[allow(dead_code)] // used by tests
@@ -559,10 +562,15 @@ fn lens_data(table: Option<&LensTable>, zoom: Option<f64>, record: &Record, dng:
             ..Default::default()
         };
         if let Some(mm) = options.manual_focal_mm.filter(|mm| mm.is_finite() && *mm > 0.0) {
-            let fx = lensfit::focal_px(width, mm, record.crop[2]) as f32;
+            // An anamorphic lens images its squeeze axis with a focal length `squeeze` times shorter
+            let generic = gyroflow_core::generic_lens::GenericLens { focal_mm: mm, corner: options.manual_corner, squeeze: options.squeeze, direction: options.direction, ..Default::default() };
+            let (sx, sy) = generic.stretch();
+            let f = lensfit::focal_px(width, mm, record.crop[2]);
+            let (fx, fy) = (f / sx, f / sy);
             lens.focal_length_mm = Some(mm as f32);
-            lens.camera_intrinsic_matrix = vec![fx, 0.0, width as f32 / 2.0, 0.0, fx, height as f32 / 2.0, 0.0, 0.0, 1.0];
-            let k = lensfit::generic_rectilinear(mm, width, height, fx as f64, options.manual_corner);
+            lens.camera_intrinsic_matrix = vec![fx as f32, 0.0, width as f32 / 2.0, 0.0, fy as f32, height as f32 / 2.0, 0.0, 0.0, 1.0];
+            let k = gyroflow_core::generic_lens::rectilinear_coeffs((width as f64 / 2.0 / fx).hypot(height as f64 / 2.0 / fy),
+                options.manual_corner.unwrap_or_else(|| gyroflow_core::generic_lens::typical_barrel(mm)));
             lens.distortion = Some(gyroflow_proto::lens_data::Distortion::OpencvFisheye(gyroflow_proto::OpenCvFisheye {
                 coefficients: k.iter().map(|v| *v as f32).collect(),
             }));
@@ -880,9 +888,16 @@ mod tests {
         let want = lensfit::focal_px(1920, 50.0, frames[0].0.crop[2]) as f32;
         assert!((fx - want).abs() < 1e-3, "{fx} vs {want}");
         assert_eq!(l[0].focal_length_mm, Some(50.0));
-        assert_eq!(fisheye(&l[0]), lensfit::generic_rectilinear(50.0, 1920, 1080, want as f64, None).iter().map(|v| *v as f32).collect::<Vec<_>>());
-        let l = lens(&Options { manual_focal_mm: Some(50.0), manual_corner: Some(-0.1) });
-        assert_eq!(fisheye(&l[0]), lensfit::generic_rectilinear(50.0, 1920, 1080, want as f64, Some(-0.1)).iter().map(|v| *v as f32).collect::<Vec<_>>());
+        let close = |got: Vec<f32>, want: [f64; 4]| got.iter().zip(want).all(|(g, w)| (*g as f64 - w).abs() < 1e-5);
+        assert!(close(fisheye(&l[0]), lensfit::generic_rectilinear(50.0, 1920, 1080, want as f64, None)));
+        let l = lens(&Options { manual_focal_mm: Some(50.0), manual_corner: Some(-0.1), ..Default::default() });
+        assert!(close(fisheye(&l[0]), lensfit::generic_rectilinear(50.0, 1920, 1080, want as f64, Some(-0.1))));
+        // An anamorphic one squeezes the focal length across the squeeze, horizontal or vertical
+        for (direction, (sx, sy)) in [(gyroflow_core::generic_lens::SqueezeDirection::Horizontal, (1.5, 1.0)), (gyroflow_core::generic_lens::SqueezeDirection::Vertical, (1.0, 1.5))] {
+            let l = lens(&Options { manual_focal_mm: Some(50.0), squeeze: 1.5, direction, ..Default::default() });
+            let m = &l[0].camera_intrinsic_matrix;
+            assert!((m[0] - want / sx).abs() < 1e-2 && (m[4] - want / sy).abs() < 1e-2, "{direction:?}: {m:?}");
+        }
         // An electronic lens ignores the manual focal.
         let electronic = with_vd(vec![(record(0, 0, vec![[0, 0, 0]; 4]), DngInfo { focal_length_mm: Some(28.0), ..manual })]);
         let l = to_messages_with(&electronic, &Options { manual_focal_mm: Some(50.0), ..Default::default() }).unwrap()[0].frame.as_ref().unwrap().lens.clone();

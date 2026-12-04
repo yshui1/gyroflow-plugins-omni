@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0
+
+- OpenFX: Generic profile handles anamorphic lenses. **Anamorphic squeeze** (None, 1.25x, 1.33x, 1.5x, 1.55x, 1.6x, 1.65x, 1.8x, 2x or Custom) and **Squeeze direction** (Horizontal, or Vertical for a vertical anamorphic lens and Vertiscope) give the lens a focal length that many times shorter across the squeeze, on the recorded sensor's axis, the way a calibrated anamorphic profile does. Lens focal (mm) is the spherical axis's. Picking a squeeze sets Input horizontal/vertical stretch for Resolve scaling, as loading a profile does. The method follows the NiYien Gyroflow fork's lens groups (squeeze ratio plus a squeeze direction separate from the lens).
+- The generic lens is now built in Gyroflow Omni's core (`gyroflow_core::generic_lens`, `yshui1/gyroflow-omni` b8f45e23), which the app's No distortion, focal length only lens uses too.
+
 ## 1.1.0
 
 - OpenFX in Resolve: added **Resolve scaling** (Auto, Scale entire image to fit, Scale full frame with crop, Stretch frame to all corners). Auto reads the timeline's Mismatched resolution files setting and the clip's own Inspector Scaling through fuscript every few seconds (Resolve Studio with external scripting set to Local), and uses Fit when it can't. With crop, the clip fills Resolve's buffer and reaches past it; the plugin used to take the middle of the buffer for the whole clip there, so the lens and gyro were applied to the wrong pixels. It now maps the whole clip, reads the part inside the buffer, and keeps the auto zoom inside that part (the core's new `source_window`): with the zoom fitted to the whole frame, shake pulled rows Resolve had cropped into view as a band at the edge. This needs Gyroflow Omni's core (`gyroflow-omni` branch `CropSourceRect`), whose kernels read a source rect that reaches outside the input buffer.

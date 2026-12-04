@@ -55,20 +55,11 @@ pub fn focal_px(frame_w: u32, focal_mm: f64, covered_cols: u16) -> f64 {
 /// is wide: a calibrated profile does better there).
 /// `corner` overrides the typical barrel: the corner's distortion against the
 /// ideal lens as a fraction (-0.05 = 5 % barrel, 0 = the ideal lens).
+/// Now `gyroflow_core::generic_lens`; kept for the tests that check the plugin against it
+#[cfg(test)]
 pub fn generic_rectilinear(focal_mm: f64, width: u32, height: u32, fx: f64, corner: Option<f64>) -> [f64; 4] {
-    let mut k = [1.0 / 3.0, 2.0 / 15.0, 17.0 / 315.0, 62.0 / 2835.0];
-    let barrel = corner.unwrap_or(match focal_mm {
-        f if f < 15.0 => -0.018,
-        f if f < 24.0 => -0.030,
-        f if f < 35.0 => -0.033,
-        f if f < 60.0 => -0.011,
-        _ => -0.002,
-    });
-    let corner = (width as f64).hypot(height as f64) / 2.0 / fx;  // tan of the corner angle
-    let t = corner.atan();
-    let ideal = t * (1.0 + k[0] * t.powi(2) + k[1] * t.powi(4) + k[2] * t.powi(6) + k[3] * t.powi(8));
-    k[0] += barrel * ideal / t.powi(3);
-    k
+    use gyroflow_core::generic_lens::{ rectilinear_coeffs, typical_barrel };
+    rectilinear_coeffs((width as f64).hypot(height as f64) / 2.0 / fx, corner.unwrap_or_else(|| typical_barrel(focal_mm)))
 }
 
 /// The green plane's four coefficients at a focus distance, as pg_dist_kr

@@ -1,9 +1,13 @@
 //! The "Generic profile" settings: a lens nobody calibrated, sized from its focal length, in place of the clip's
-//! lens profile. A SIGMA fp CinemaDNG take gets it per frame through `fsg2` (the camera reports its sensor mode); any
-//! other clip gets a lens profile synthesized here.
+//! lens profile, spherical or anamorphic (`gyroflow_core::generic_lens`). A SIGMA fp CinemaDNG take gets it per frame
+//! through `fsg2` (the camera reports its sensor mode); any other clip gets a lens profile synthesized here.
 use gyroflow_core::StabilizationManager;
-use gyroflow_core::lens_profile::{ CameraParams, Dimensions, LensProfile };
-use crate::{ fsg2, lensfit, video_metadata };
+use gyroflow_core::generic_lens::{ GenericLens, SqueezeDirection };
+use gyroflow_core::lens_profile::LensProfile;
+use crate::{ fsg2, video_metadata };
+
+/// The anamorphic squeezes of the "Anamorphic squeeze" menu, index 0 = spherical; the index after the last = Custom
+pub const SQUEEZE_OPTIONS: [f64; 9] = [1.0, 1.25, 4.0 / 3.0, 1.5, 1.55, 1.6, 1.65, 1.8, 2.0];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ManualLens {
@@ -12,35 +16,30 @@ pub struct ManualLens {
     pub corner: Option<f64>,
     /// The width of the sensor area the clip records, in mm, when the clip doesn't report it
     pub sensor_width_mm: f64,
+    /// The anamorphic squeeze, 1 for a spherical lens
+    pub squeeze: f64,
+    /// The squeeze's axis on the recorded sensor, before the video rotation (Vertical: vertical anamorphic, Vertiscope)
+    pub direction: SqueezeDirection,
 }
 
 impl ManualLens {
     pub fn fsg2_options(&self) -> fsg2::Options {
-        fsg2::Options { manual_focal_mm: Some(self.focal_mm), manual_corner: self.corner }
+        fsg2::Options { manual_focal_mm: Some(self.focal_mm), manual_corner: self.corner, squeeze: self.squeeze, direction: self.direction }
     }
 
-    /// An ideal rectilinear lens in Gyroflow's (OpenCV fisheye) model, with the barrel of `lensfit::generic_rectilinear`
+    fn generic(&self, sensor_width_mm: f64) -> GenericLens {
+        GenericLens { focal_mm: self.focal_mm, sensor_width_mm, corner: self.corner, squeeze: self.squeeze, direction: self.direction }
+    }
+
+    /// The de-squeeze of the recorded frame (horizontal, vertical), for the stretch controls
+    pub fn stretch(&self) -> (f64, f64) {
+        self.generic(self.sensor_width_mm).stretch()
+    }
+
+    /// An ideal rectilinear lens in Gyroflow's (OpenCV fisheye) model, with the barrel of `lensfit::generic_rectilinear`,
+    /// squeezed along `direction` when anamorphic
     pub fn profile(&self, width: usize, height: usize, sensor_width_mm: f64) -> LensProfile {
-        let (w, h) = (width as f64, height as f64);
-        let fx = w * self.focal_mm / sensor_width_mm;
-        let coeffs = lensfit::generic_rectilinear(self.focal_mm, width as u32, height as u32, fx, self.corner);
-        let mut profile = LensProfile::default();
-        profile.lens_model = format!("Generic profile {} mm", self.focal_mm);
-        profile.note = format!("Uncalibrated: {:.2} mm sensor width, {}", sensor_width_mm,
-            self.corner.map_or("typical distortion".to_owned(), |c| format!("corner distortion {:+.1} %", c * 100.0)));
-        profile.calib_dimension = Dimensions { w: width, h: height };
-        profile.orig_dimension = Dimensions { w: width, h: height };
-        profile.input_horizontal_stretch = 1.0;
-        profile.input_vertical_stretch = 1.0;
-        profile.focal_length = Some(self.focal_mm);
-        profile.fisheye_params = CameraParams {
-            camera_matrix: vec![[fx, 0.0, w / 2.0], [0.0, fx, h / 2.0], [0.0, 0.0, 1.0]],
-            distortion_coeffs: coeffs.to_vec(),
-            ..Default::default()
-        };
-        profile.init();
-        profile.finalize();
-        profile
+        self.generic(sensor_width_mm).profile(width, height)
     }
 }
 
@@ -81,8 +80,8 @@ pub fn apply(stab: &StabilizationManager, lens: &ManualLens) -> crate::PluginRes
     if width == 0 || height == 0 { return Err("The clip has no size".into()); }
     let sensor_width_mm = clip_sensor_width_mm(stab).unwrap_or(lens.sensor_width_mm);
     let profile = lens.profile(width, height, sensor_width_mm);
-    log::info!("Generic profile {lens:?} on {width}x{height}: sensor width {sensor_width_mm:.2} mm, fx {:.1}, coefficients {:?}",
-        profile.fisheye_params.camera_matrix[0][0], profile.fisheye_params.distortion_coeffs);
+    log::info!("Generic profile {lens:?} on {width}x{height}: sensor width {sensor_width_mm:.2} mm, fx {:.1}, fy {:.1}, coefficients {:?}",
+        profile.fisheye_params.camera_matrix[0][0], profile.fisheye_params.camera_matrix[1][1], profile.fisheye_params.distortion_coeffs);
     stab.load_lens_profile(&profile.get_json_value()?.to_string())?;
     Ok(())
 }
@@ -100,7 +99,7 @@ mod tests {
 
     #[test]
     fn full_frame_profile_from_the_focal_length() {
-        let lens = ManualLens { focal_mm: 80.0, corner: Some(0.0), sensor_width_mm: 36.0 };
+        let lens = ManualLens { focal_mm: 80.0, corner: Some(0.0), sensor_width_mm: 36.0, squeeze: 1.0, direction: SqueezeDirection::Horizontal };
         let profile = lens.profile(3840, 2160, 36.0);
         assert!((profile.fisheye_params.camera_matrix[0][0] - 3840.0 * 80.0 / 36.0).abs() < 1e-9);
         // No corner distortion: rectilinear, the corner where tan(theta) * fx puts it
@@ -108,6 +107,38 @@ mod tests {
         let corner = (1920.0f64).hypot(1080.0);
         let theta = (corner / fx).atan();
         assert!((radius(fx, &profile.fisheye_params.distortion_coeffs, theta) - corner).abs() < 0.01);
+    }
+
+    /// A 1.5x anamorphic on a full frame 3:2 recording: the spherical axis's focal from the pixel pitch, the squeeze
+    /// axis's 1.5x shorter, the stretch controls' de-squeeze along that axis
+    #[test]
+    fn anamorphic_profile_squeezes_one_axis() {
+        for (direction, stretch) in [(SqueezeDirection::Horizontal, (1.5, 1.0)), (SqueezeDirection::Vertical, (1.0, 1.5))] {
+            let lens = ManualLens { focal_mm: 50.0, corner: None, sensor_width_mm: 36.0, squeeze: 1.5, direction };
+            assert_eq!(lens.stretch(), stretch);
+            let profile = lens.profile(6000, 4000, 36.0);
+            let f = 6000.0 * 50.0 / 36.0;
+            // In the recorded pixels: the plugin keeps the core's stretch at 1, the host de-squeezes after the effect
+            let (fx, fy) = gyroflow_core::generic_lens::effective_focal_px(&profile, 6000, 4000, false);
+            assert!((fx - f / stretch.0).abs() < 1e-9 && (fy - f / stretch.1).abs() < 1e-9, "{direction:?}: {fx} {fy}");
+            assert_eq!((profile.input_horizontal_stretch, profile.input_vertical_stretch), stretch);
+        }
+    }
+
+    /// Through the core as the plugin renders (stretch 1, the host de-squeezes after the effect): fx/fy is the squeeze's,
+    /// fx shorter for a horizontal squeeze, fy for a vertical one (Vertiscope)
+    #[test]
+    fn anamorphic_profile_through_the_core() {
+        for (direction, ratio) in [(SqueezeDirection::Horizontal, 1.0 / 1.5), (SqueezeDirection::Vertical, 1.5)] {
+            let stab = StabilizationManager::default();
+            stab.params.write().size = (6000, 4000);
+            apply(&stab, &ManualLens { focal_mm: 50.0, corner: None, sensor_width_mm: 36.0, squeeze: 1.5, direction }).unwrap();
+            assert_eq!(stab.lens.read().input_horizontal_stretch * stab.lens.read().input_vertical_stretch, 1.5, "{direction:?}: the profile's stretch");
+            stab.set_input_horizontal_stretch(1.0);
+            stab.set_input_vertical_stretch(1.0);
+            let r = crate::GyroflowPluginBaseInstance::read_pixel_focal_ratio(&stab);
+            assert!((r - ratio).abs() < 1e-6, "{direction:?}: fx/fy {r}");
+        }
     }
 
     /// GYROFLOW_MANUAL_LENS_SONY_DIR=<folder of Sony clips of one zoom lens>, GYROFLOW_MANUAL_LENS_PROFILE=<its zoom profile>:
@@ -132,7 +163,7 @@ mod tests {
             let sensor_mm = clip_sensor_width_mm(&stab).expect("Sony clips report their sensor area");
 
             for corner in [None, Some(0.0)] {
-                apply(&stab, &ManualLens { focal_mm, corner, sensor_width_mm: 36.0 }).unwrap();
+                apply(&stab, &ManualLens { focal_mm, corner, sensor_width_mm: 36.0, squeeze: 1.0, direction: SqueezeDirection::Horizontal }).unwrap();
                 let manual = stab.lens.read().clone();
                 let (fx, k) = (manual.fisheye_params.camera_matrix[0][0], manual.fisheye_params.distortion_coeffs.clone());
 

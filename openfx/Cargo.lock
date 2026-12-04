@@ -1136,7 +1136,7 @@ dependencies = [
 [[package]]
 name = "gyroflow-core"
 version = "1.7.1"
-source = "git+https://github.com/yshui1/gyroflow-omni.git?rev=8ab56722#8ab56722b02740d7cf9e848966095750c6feb782"
+source = "git+https://github.com/yshui1/gyroflow-omni.git?rev=b8f45e23#b8f45e230073dd074c0387705d91b4e53050edb7"
 dependencies = [
  "ahrs",
  "akaze",
@@ -1215,7 +1215,7 @@ dependencies = [
 
 [[package]]
 name = "gyroflow-ofx"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "gyroflow-plugin-base",
  "log",
@@ -3214,7 +3214,7 @@ source = "git+https://github.com/Rust-GPU/rust-gpu?rev=854e9ba#854e9ba7da26d52ca
 [[package]]
 name = "stabilize_spirv"
 version = "0.0.0"
-source = "git+https://github.com/yshui1/gyroflow-omni.git?rev=8ab56722#8ab56722b02740d7cf9e848966095750c6feb782"
+source = "git+https://github.com/yshui1/gyroflow-omni.git?rev=b8f45e23#b8f45e230073dd074c0387705d91b4e53050edb7"
 dependencies = [
  "spirv-std",
 ]
