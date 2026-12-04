@@ -99,6 +99,9 @@ pub enum Params {
     ManualSensorWidth,
     ManualDistortionAuto,
     ManualDistortion,
+    ManualSqueeze,
+    ManualCustomSqueeze,
+    ManualSqueezeDirection,
 }
 
 /// A legacy or newly loaded OFX instance still needs the clip's readout value.
@@ -519,6 +522,9 @@ impl GyroflowPluginBase {
                 ParameterType::Slider   { id: "ManualSensorWidth",    label: "Sensor width (mm)",            hint: "The width of the sensor area the clip records, in mm (36 = full frame, about 23.5 = APS-C / Super 35). The clip's own value is used when it reports one (Sony, SIGMA fp CinemaDNG, SIGMA fp II), and set here while Use generic profile is off.", min: 1.0, max: 100.0, default: 36.0 },
                 ParameterType::Checkbox { id: "ManualDistortionAuto", label: "Typical distortion for focal", hint: "The barrel distortion typical of the focal length (from Gyroflow's lens database), for RAW. Off: use Corner distortion, 0 for video the camera already corrected.", default: true },
                 ParameterType::Slider   { id: "ManualDistortion",     label: "Corner distortion (%)",        hint: "With Typical distortion off: the frame corner against an ideal lens. Negative = barrel, positive = pincushion, 0 = none.", min: -30.0, max: 10.0, default: 0.0 },
+                ParameterType::Select   { id: "ManualSqueeze",        label: "Anamorphic squeeze",           hint: "The squeeze of an anamorphic lens or adapter, None for a spherical lens. Lens focal is then the focal length of the lens's spherical axis. Sets the input stretch for Resolve's scaling.", options: vec!["None (spherical)", "1.25x", "1.33x", "1.5x", "1.55x", "1.6x", "1.65x", "1.8x", "2x", "Custom"], default: "None (spherical)" },
+                ParameterType::Slider   { id: "ManualCustomSqueeze",  label: "Custom squeeze",               hint: "The anamorphic squeeze (1.0x - 2.0x), used when Anamorphic squeeze is set to Custom", min: 1.0, max: 2.0, default: 1.3333 },
+                ParameterType::Select   { id: "ManualSqueezeDirection", label: "Squeeze direction",          hint: "The axis of the recorded sensor the lens squeezes, before Video rotation. Horizontal: the lens upright on the camera, also with the camera on its side. Vertical: a vertical anamorphic lens, or Vertiscope (the camera turned 90 degrees and the lens turned back on its mount); set Video rotation to turn the frame upright.", options: vec!["Horizontal", "Vertical (Vertiscope)"], default: "Horizontal" },
             ] },
             ParameterType::Group { id: "AdjustGroup", label: "Adjust parameters", opened: true, parameters: vec![
                 ParameterType::Slider   { id: "Smoothness",             label: "Smoothness",           hint: "Smoothness",                   min: 1.0,    max: 300.0, default: 50.0 },
@@ -880,6 +886,8 @@ impl GyroflowPluginBaseInstance {
         // custom value is gated on the "Custom" selection.
         let _ = params.set_enabled(Params::CustomSqueezeRatio,
                                    params.get_i32(Params::SqueezeRatio).unwrap_or(0) == 10);
+        let _ = params.set_enabled(Params::ManualCustomSqueeze,
+                                   params.get_i32(Params::ManualSqueeze).unwrap_or(0) as usize == manual_lens::SQUEEZE_OPTIONS.len());
         if loaded {
             let _ = GyroflowPluginBase::sync_vertical_stretch_control(params);
         } else {
@@ -1405,7 +1413,7 @@ impl GyroflowPluginBaseInstance {
     pub fn stab_key(params: &dyn GyroflowPluginParams) -> PluginResult<String> {
         let path = params.get_string(Params::ProjectPath)?;
         let manual_lens = match Self::manual_lens(params, &path) {
-            Some(lens) => format!(":manual{}:{:?}:{}", lens.focal_mm, lens.corner, lens.sensor_width_mm),
+            Some(lens) => format!(":manual{}:{:?}:{}:{}:{:?}", lens.focal_mm, lens.corner, lens.sensor_width_mm, lens.squeeze, lens.direction),
             None => String::new(),
         };
         Ok(format!("{}{}:{}:{}:{}{manual_lens}", path, params.get_string(Params::InstanceId)?, GyroflowPluginBase::get_squeeze(params), GyroflowPluginBase::get_vertical_stretch(params), Self::uses_calibrated_source(params)))
@@ -1421,7 +1429,24 @@ impl GyroflowPluginBaseInstance {
         let corner = (!params.get_bool(Params::ManualDistortionAuto).unwrap_or(true))
             .then(|| params.get_f64(Params::ManualDistortion).unwrap_or(0.0) / 100.0);
         let sensor_width_mm = params.get_f64(Params::ManualSensorWidth).ok().filter(|mm| mm.is_finite() && *mm > 0.0).unwrap_or(36.0);
-        Some(manual_lens::ManualLens { focal_mm, corner, sensor_width_mm })
+        let (squeeze, direction) = Self::manual_squeeze(params);
+        Some(manual_lens::ManualLens { focal_mm, corner, sensor_width_mm, squeeze, direction })
+    }
+
+    /// The generic profile's anamorphic squeeze (1 = spherical) and its axis on the recorded sensor
+    pub fn manual_squeeze(params: &dyn GyroflowPluginParams) -> (f64, gyroflow_core::generic_lens::SqueezeDirection) {
+        let squeeze = match params.get_i32(Params::ManualSqueeze) {
+            Ok(index) if index >= 0 && (index as usize) < manual_lens::SQUEEZE_OPTIONS.len() => manual_lens::SQUEEZE_OPTIONS[index as usize],
+            Ok(index) if index as usize == manual_lens::SQUEEZE_OPTIONS.len() =>
+                params.get_f64(Params::ManualCustomSqueeze).ok().filter(|v| v.is_finite()).map_or(1.0, |v| v.clamp(1.0, 2.0)),
+            _ => 1.0,
+        };
+        let direction = if params.get_i32(Params::ManualSqueezeDirection).unwrap_or(0) == 1 {
+            gyroflow_core::generic_lens::SqueezeDirection::Vertical
+        } else {
+            gyroflow_core::generic_lens::SqueezeDirection::Horizontal
+        };
+        (squeeze, direction)
     }
 
     pub fn distortion_aware_border(params: &dyn GyroflowPluginParams) -> bool {
@@ -2287,9 +2312,23 @@ impl GyroflowPluginBaseInstance {
             }
             self.keep_adjustments = false;
         }
+        if param == Params::ManualSqueeze {
+            let _ = params.set_enabled(Params::ManualCustomSqueeze, params.get_i32(Params::ManualSqueeze).unwrap_or(0) as usize == manual_lens::SQUEEZE_OPTIONS.len());
+        }
+        // The generic profile's squeeze goes to the stretch controls, as a loaded profile's does (see `lens_stretch_for`):
+        // switched on, or its squeeze changed while on. Switched off, the loaded profile's stretch, when there is one
+        if user_edited && matches!(param, Params::ManualLens | Params::ManualSqueeze | Params::ManualCustomSqueeze | Params::ManualSqueezeDirection) {
+            let path = params.get_string(Params::ProjectPath).unwrap_or_default();
+            match Self::manual_lens(params, &path) {
+                Some(lens) => self.set_lens_stretch(params, lens.stretch())?,
+                None if param == Params::ManualLens => self.refresh_lens_stretch(params)?,
+                None => { }
+            }
+        }
         if param == Params::ProjectPath || param == Params::ReloadProject || param == Params::DontDrawOutside
             || (param == Params::ManualLens && user_edited)
-            || (matches!(param, Params::ManualFocalLength | Params::ManualSensorWidth | Params::ManualDistortionAuto | Params::ManualDistortion)
+            || (matches!(param, Params::ManualFocalLength | Params::ManualSensorWidth | Params::ManualDistortionAuto | Params::ManualDistortion
+                                | Params::ManualSqueeze | Params::ManualCustomSqueeze | Params::ManualSqueezeDirection)
                 && user_edited && params.get_bool(Params::ManualLens).unwrap_or(false)) {
             if (param == Params::ReloadProject || (param == Params::ProjectPath && user_edited))
                 && params.get_f64(Params::RollingShutterReadout).is_ok()
@@ -2631,7 +2670,7 @@ mod tests {
         // A take shot on a lens without contacts gets a camera matrix for every frame from the manual focal
         if stab.gyro.read().file_metadata.read().lens_params.is_empty() {
             let manual = StabilizationManager::default();
-            let lens = fsg2::Options { manual_focal_mm: Some(35.0), manual_corner: None };
+            let lens = fsg2::Options { manual_focal_mm: Some(35.0), ..Default::default() };
             GyroflowPluginBaseInstance::load_cinemadng(&manual, &path, &lens).unwrap();
             let gyro = manual.gyro.read();
             let md = gyro.file_metadata.read();
@@ -2659,7 +2698,7 @@ mod tests {
         let off_key = GyroflowPluginBaseInstance::stab_key(&params).unwrap();
 
         params.bools.insert(Params::ManualLens, true);
-        assert_eq!(GyroflowPluginBaseInstance::manual_lens(&params, dng), Some(ManualLens { focal_mm: 80.0, corner: None, sensor_width_mm: 36.0 }));
+        assert_eq!(GyroflowPluginBaseInstance::manual_lens(&params, dng), Some(ManualLens { focal_mm: 80.0, corner: None, sensor_width_mm: 36.0, squeeze: 1.0, direction: gyroflow_core::generic_lens::SqueezeDirection::Horizontal }));
         let on_key = GyroflowPluginBaseInstance::stab_key(&params).unwrap();
         assert_ne!(on_key, off_key, "switching it on loads the clip again");
 
@@ -2667,6 +2706,22 @@ mod tests {
         params.f64s.insert(Params::ManualDistortion, -5.0);
         assert_eq!(GyroflowPluginBaseInstance::manual_lens(&params, dng).unwrap().corner, Some(-0.05));
         assert_ne!(GyroflowPluginBaseInstance::stab_key(&params).unwrap(), on_key, "a change loads the clip again");
+
+        // Anamorphic: a squeeze from the menu or Custom, along either axis of the sensor
+        use gyroflow_core::generic_lens::SqueezeDirection;
+        let spherical_key = GyroflowPluginBaseInstance::stab_key(&params).unwrap();
+        params.i32s.insert(Params::ManualSqueeze, 3);
+        assert_eq!(GyroflowPluginBaseInstance::manual_squeeze(&params), (1.5, SqueezeDirection::Horizontal));
+        let squeezed_key = GyroflowPluginBaseInstance::stab_key(&params).unwrap();
+        assert_ne!(squeezed_key, spherical_key, "a squeeze loads the clip again");
+        params.i32s.insert(Params::ManualSqueezeDirection, 1);
+        assert_eq!(GyroflowPluginBaseInstance::manual_lens(&params, dng).unwrap().stretch(), (1.0, 1.5), "Vertiscope de-squeezes the recorded height");
+        assert_ne!(GyroflowPluginBaseInstance::stab_key(&params).unwrap(), squeezed_key, "so does the direction");
+        params.i32s.insert(Params::ManualSqueeze, manual_lens::SQUEEZE_OPTIONS.len() as i32);
+        params.f64s.insert(Params::ManualCustomSqueeze, 1.42);
+        assert_eq!(GyroflowPluginBaseInstance::manual_squeeze(&params).0, 1.42);
+        params.f64s.insert(Params::ManualCustomSqueeze, 3.0);
+        assert_eq!(GyroflowPluginBaseInstance::manual_squeeze(&params).0, 2.0, "clamped like the stretch controls");
 
         assert!(GyroflowPluginBaseInstance::manual_lens(&params, "C:/clip/A001.MP4").is_some(), "any clip");
         assert!(GyroflowPluginBaseInstance::manual_lens(&params, "C:/clip/A001.gyroflow").is_some(), "over a project's lens");

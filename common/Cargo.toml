@@ -13,8 +13,9 @@ lru = "0.19"
 #gyroflow-core = { git = "https://github.com/gyroflow/gyroflow.git", default-features = false, rev = "eb695f0", features = ["bundle-lens-profiles", "use-opencl", "cache-gyro-metadata"] }
 # Gyroflow Omni's core (branch anamorphic-ibis-skew, on top of CropSourceRect): reads a source rect that reaches outside
 # the input buffer, and autoloads an anamorphic lens profile over a clip's built-in lens metadata
-gyroflow-core = { git = "https://github.com/yshui1/gyroflow-omni.git", default-features = false, rev = "8ab56722", features = ["bundle-lens-profiles", "use-opencl", "cache-gyro-metadata"] }
-#gyroflow-core = { path = "../../gyroflow-omni/src/core", default-features = false, features = ["bundle-lens-profiles", "use-opencl", "cache-gyro-metadata"] }
+#gyroflow-core = { git = "https://github.com/yshui1/gyroflow-omni.git", default-features = false, rev = "8ab56722", features = ["bundle-lens-profiles", "use-opencl", "cache-gyro-metadata"] }
+# Local core for now: branch genericProfileAnamorphic adds generic_lens (pin a pushed rev before a release)
+gyroflow-core = { path = "../../gyroflow-omni/src/core", default-features = false, features = ["bundle-lens-profiles", "use-opencl", "cache-gyro-metadata"] }
 log-panics = "2.1"
 serde = "1"
 serde_json = "1"

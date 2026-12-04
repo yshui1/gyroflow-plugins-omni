@@ -120,6 +120,17 @@ profile**. Turn it off to go back to them.
   SIGMA fp profiles in Gyroflow's lens database. This suits RAW. For video the camera has already
   corrected for distortion (Sony's in-camera lens compensation, for example), so turn it off and leave
   **Corner distortion (%)** at 0. Negative values are barrel, positive values are pincushion.
+- **Anamorphic squeeze:** for an anamorphic lens or adapter without a profile, pick its squeeze (1.25x
+  to 2x, or **Custom**). **Lens focal (mm)** is then the focal length the lens is sold as, the one of
+  its spherical axis; across the squeeze it sees as wide as a lens that many times shorter. Picking a
+  squeeze also sets **Input horizontal/vertical stretch** for Resolve's scaling, as loading a profile
+  does. It doesn't de-squeeze the picture: do that after the effect, as before.
+- **Squeeze direction:** the axis of the recorded sensor the lens squeezes, before **Video rotation**.
+  - **Horizontal:** the lens upright on an upright camera, the usual case. Also a camera turned on its
+    side with the lens turned with it (a portrait frame with vertical flares).
+  - **Vertical (Vertiscope):** a vertical anamorphic lens on an upright camera, or Vertiscope: the
+    camera turned 90° for a portrait frame and the lens turned back on its mount, so the flares stay
+    horizontal. Set **Video rotation** to turn the frame upright.
 
 The plugin also reads matching JSON clip metadata. For directly loaded clips, `frame_readout_time`
 (in milliseconds) and `frame_readout_direction` supply the detected rolling shutter setting. You can
