@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 - OpenFX: Generic profile handles anamorphic lenses. **Anamorphic squeeze** (None, 1.25x, 1.33x, 1.5x, 1.55x, 1.6x, 1.65x, 1.8x, 2x or Custom) and **Squeeze direction** (Horizontal, or Vertical for a vertical anamorphic lens and Vertiscope) give the lens a focal length that many times shorter across the squeeze, on the recorded sensor's axis, the way a calibrated anamorphic profile does. Lens focal (mm) is the spherical axis's. Picking a squeeze sets Input horizontal/vertical stretch for Resolve scaling, as loading a profile does. The method follows the NiYien Gyroflow fork's lens groups (squeeze ratio plus a squeeze direction separate from the lens).
-- The generic lens is now built in Gyroflow Omni's core (`gyroflow_core::generic_lens`, branch `genericProfileAnamorphic`), so the app can use it too.
+- The generic lens is now built in Gyroflow Omni's core (`gyroflow_core::generic_lens`, `yshui1/gyroflow-omni` b8f45e23), which the app's No distortion, focal length only lens uses too.
 
 ## 1.1.0
 
