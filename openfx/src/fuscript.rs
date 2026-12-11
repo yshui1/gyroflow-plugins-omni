@@ -20,6 +20,9 @@ pub struct ResolveScalingInfo {
     /// follow, `None` when it follows the timeline's
     pub item_path: String,
     pub item: Option<Option<HostScaling>>,
+    /// The pixel aspect of the clip under the playhead (its Clip Attributes PAR), as a stretch of its width: Resolve
+    /// de-squeezes the clip by it before the effect. `None` when it can't be told
+    pub item_par: Option<f64>,
 }
 impl ResolveScalingInfo {
     /// The scaling of the clip of `source_path`: its own when it's the one under the playhead, the timeline's otherwise
@@ -30,8 +33,25 @@ impl ResolveScalingInfo {
         }
     }
 
+    /// The pixel aspect Resolve gives the clip of `source_path` before the effect, when it's the one under the playhead
+    pub fn par_for_clip(&self, source_path: &str) -> Option<f64> {
+        if source_path.is_empty() || !GyroflowPluginBase::same_file(&self.item_path, source_path) { return None; }
+        self.item_par
+    }
+
+    /// A clip's PAR as Resolve's Clip Attributes name it: a number ("1.5", "1.33"), "Square", or "Cinemascope" (2x).
+    /// The standard definition ones ("16:9 anamorphic", "4:3 standard definition") and anything else are `None`
+    pub fn parse_par(par: &str) -> Option<f64> {
+        let par = par.trim();
+        if par.eq_ignore_ascii_case("square") { return Some(1.0); }
+        if par.eq_ignore_ascii_case("cinemascope") { return Some(2.0); }
+        let value = par.trim_end_matches(['x', 'X']).trim().parse::<f64>().ok()?;
+        (value.is_finite() && value > 0.1 && value < 10.0).then_some(value)
+    }
+
     /// Parses the output of `SCALING_SCRIPT`: the timeline setting, the item's Scaling and file, then the values of
-    /// resolve.SCALE_USE_PROJECT, _CROP, _FIT, _FILL and _STRETCH (`nil` where the API doesn't have them)
+    /// resolve.SCALE_USE_PROJECT, _CROP, _FIT, _FILL and _STRETCH (`nil` where the API doesn't have them), then the
+    /// clip's PAR
     fn parse(stdout: &str) -> Option<Self> {
         let lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
         if lines.len() < 3 { return None; }
@@ -45,7 +65,8 @@ impl ResolveScalingInfo {
             else if x == stretch { Some(Some(HostScaling::Stretch)) }
             else { let _ = center_crop; Some(None) }
         });
-        Some(Self { timeline: HostScaling::from_resolve_setting(lines[0]), item_path: replace_frame_count(lines[2]), item })
+        let item_par = lines.get(8).and_then(|x| Self::parse_par(x));
+        Some(Self { timeline: HostScaling::from_resolve_setting(lines[0]), item_path: replace_frame_count(lines[2]), item, item_par })
     }
 }
 
@@ -53,7 +74,8 @@ const SCALING_SCRIPT: &str = "r = Resolve(); tl = r:GetProjectManager():GetCurre
     print(tl:GetSetting('timelineInputResMismatchBehavior'));
     it = tl:GetCurrentVideoItem(); mp = it and it:GetMediaPoolItem();
     print(it and it:GetProperty('Scaling') or ''); print(mp and mp:GetClipProperty()['File Path'] or '');
-    print(r.SCALE_USE_PROJECT); print(r.SCALE_CROP); print(r.SCALE_FIT); print(r.SCALE_FILL); print(r.SCALE_STRETCH)";
+    print(r.SCALE_USE_PROJECT); print(r.SCALE_CROP); print(r.SCALE_FIT); print(r.SCALE_FILL); print(r.SCALE_STRETCH);
+    print(mp and mp:GetClipProperty()['PAR'] or '')";
 
 struct ScalingQuery { info: Option<ResolveScalingInfo>, asked: Option<Instant>, running: bool, failed: bool }
 static SCALING_QUERY: Mutex<ScalingQuery> = Mutex::new(ScalingQuery { info: None, asked: None, running: false, failed: false });
@@ -222,6 +244,22 @@ impl CurrentFileInfo {
 #[cfg(test)]
 mod tests {
     use super::{ replace_frame_count, ResolveScalingInfo, HostScaling };
+
+    #[test]
+    fn reads_the_pixel_aspect_of_the_clip() {
+        assert_eq!(ResolveScalingInfo::parse_par("1.5"), Some(1.5));
+        assert_eq!(ResolveScalingInfo::parse_par(" 1.33 "), Some(1.33));
+        assert_eq!(ResolveScalingInfo::parse_par("2.0x"), Some(2.0));
+        assert_eq!(ResolveScalingInfo::parse_par("Square"), Some(1.0));
+        assert_eq!(ResolveScalingInfo::parse_par("Cinemascope"), Some(2.0));
+        assert_eq!(ResolveScalingInfo::parse_par("16:9 anamorphic"), None);
+        assert_eq!(ResolveScalingInfo::parse_par(""), None);
+        let info = ResolveScalingInfo::parse("scaleToCrop\n0\nC:/a.mxf\n0\n1\n2\n3\n4\n1.5\n").unwrap();
+        assert_eq!(info.par_for_clip("C:/a.mxf"), Some(1.5));
+        assert_eq!(info.par_for_clip("C:/b.mxf"), None);
+        // Older output, without the PAR line
+        assert_eq!(ResolveScalingInfo::parse("scaleToCrop\n0\nC:/a.mxf\n0\n1\n2\n3\n4\n").unwrap().par_for_clip("C:/a.mxf"), None);
+    }
 
     #[test]
     fn reads_the_scaling_of_the_clip() {

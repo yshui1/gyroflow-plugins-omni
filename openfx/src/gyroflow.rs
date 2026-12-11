@@ -74,6 +74,8 @@ fn lens_profile_options() -> Vec<&'static str> {
 }
 const RESOLVE_SCALING: (&str, &str, &str) = ("ResolveScaling", "Resolve scaling", "How DaVinci Resolve fits the clip in the timeline: the project's Mismatched resolution files setting, or the clip's own Scaling in the Inspector. Auto reads it from Resolve (needs Resolve Studio with external scripting set to Local), and uses Scale entire image to fit when it can't.");
 const RESOLVE_SCALING_OPTIONS: [&str; 4] = ["Auto (from Resolve)", "Scale entire image to fit", "Scale full frame with crop", "Stretch frame to all corners"];
+const HOST_DESQUEEZE: (&str, &str, &str) = ("HostDesqueeze", "De-squeeze before effect", "Whether DaVinci Resolve de-squeezes the clip before this effect, with the clip's Pixel Aspect Ratio in Clip Attributes. Auto reads the PAR from Resolve (needs Resolve Studio with external scripting set to Local). The stabilization is the same either way: the camera's IBIS shift and roll are undone on the recorded pixels, and the de-squeeze is applied last.");
+const HOST_DESQUEEZE_OPTIONS: [&str; 3] = ["Auto (clip pixel aspect from Resolve)", "No: square pixels, de-squeezed after the effect", "Yes: by the Input horizontal and vertical stretch"];
 const DISTORTION_AWARE_BORDER: (&str, &str, &str) = ("DistortionAwareBorder", "Distortion-Aware Border", "Use the lens distortion model for the stabilization border. RS Compen. Only always uses rectangular geometry.");
 const ROLLING_SHUTTER_GROUP: (&str, &str, &str) = ("RollingShutterGroup", "Rolling Shutter", "");
 const ROLLING_SHUTTER_TOGGLES: [(&str, &str, &str); 2] = [
@@ -129,6 +131,8 @@ fn relabel_params(param_set: &ParamSetHandle, lang: InspectorLanguage) {
     relabel(param_set, id, label, hint, &[LENS_PROFILE_LIST_PROMPT], lang);
     let (id, label, hint) = RESOLVE_SCALING;
     relabel(param_set, id, label, hint, &RESOLVE_SCALING_OPTIONS, lang);
+    let (id, label, hint) = HOST_DESQUEEZE;
+    relabel(param_set, id, label, hint, &HOST_DESQUEEZE_OPTIONS, lang);
     for (id, label, hint) in [DISTORTION_AWARE_BORDER, ROLLING_SHUTTER_GROUP, ROLLING_SHUTTER_READOUT].into_iter()
         .chain(ROLLING_SHUTTER_TOGGLES).chain(LENS_INFO_PARAMS) {
         relabel(param_set, id, label, hint, &[], lang);
@@ -203,6 +207,7 @@ define_params!(ParamHandler {
         Language              => language:                 ParamHandle<Int>,
         LensProfileList       => lens_profile_list:        ParamHandle<Int>,
         ResolveScaling        => resolve_scaling:          ParamHandle<Int>,
+        HostDesqueeze         => host_desqueeze:           ParamHandle<Int>,
         ManualSqueeze         => manual_squeeze:           ParamHandle<Int>,
         ManualSqueezeDirection=> manual_squeeze_direction: ParamHandle<Int>,
     ],
@@ -429,6 +434,23 @@ impl InstanceData {
         }
     }
 
+    /// The pixel aspect Resolve gives the clip before the effect (see `GyroflowPluginBaseInstance::host_par`): as chosen,
+    /// or read from Resolve. Auto keeps the last one read while another clip is under the playhead, and is `1` on the
+    /// Fusion page and in other hosts, which hand the clip's recorded pixels
+    fn host_par(&self) -> f64 {
+        if !self.plugin.fixed_output_size {
+            return 1.0;
+        }
+        match self.params.get_i32(Params::HostDesqueeze).unwrap_or(0) {
+            1 => 1.0,
+            2 => GyroflowPluginBase::get_squeeze(&self.params) / GyroflowPluginBase::get_vertical_stretch(&self.params),
+            _ => {
+                let source = self.source_media_path.get_value().unwrap_or_default();
+                crate::fuscript::resolve_scaling().and_then(|x| x.par_for_clip(&source)).unwrap_or(self.plugin.host_par)
+            }
+        }
+    }
+
     fn stab_manager(&mut self, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, output_rect: RectI, thumbnail: bool, loading_pending_video_file: bool) -> Result<Arc<StabilizationManager>> {
         /*let source_rect = self.source_clip.get_region_of_definition(0.0)?;
         let mut source_rect = RectI {
@@ -444,6 +466,8 @@ impl InstanceData {
         let mut out_size = ((output_rect.x2 - output_rect.x1) as usize, (output_rect.y2 - output_rect.y1) as usize);
         let scaling = self.host_scaling();
         self.plugin.set_host_scaling(&mut self.params, manager_cache, scaling);
+        let par = self.host_par();
+        self.plugin.set_host_par(&mut self.params, manager_cache, par);
         if self.plugin.fixed_output_size {
             if thumbnail || out_size.0.max(out_size.1) < 320 {
                 if self.plugin.last_out_size != (0, 0) {
@@ -665,7 +689,10 @@ impl Execute for GyroflowPlugin {
                 let input_rotation = instance_data.params.get_f64_at_time(Params::InputRotation, TimeType::Frame(time)).unwrap_or_default();
                 let keep_clip_frame = rolling_shutter_only || (!is_vegas && instance_data.plugin.keep_clip_frame(&instance_data.params, video_size, input_rotation, (out_size.0, out_size.1)));
                 let scaling = if is_vegas { HostScaling::Fit } else { instance_data.plugin.host_scaling };
-                let geometry = GyroflowPluginBase::render_geometry_scaled(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page, keep_clip_frame, true, scaling);
+                // A clip Resolve de-squeezed before the effect is placed at its aspect after the PAR, and the stabilized frame,
+                // in recorded pixels, is stretched by it to the rects (see `GyroflowPluginBaseInstance::host_par`)
+                let host_par = if is_vegas { 1.0 } else { instance_data.plugin.host_par };
+                let geometry = GyroflowPluginBase::render_geometry_placed(video_size, input_rotation, (src_size.0, src_size.1), (out_size.0, out_size.1), instance_data.is_fusion_page, keep_clip_frame, true, scaling, host_par);
                 // The output size has the aspect of what it's drawn into
                 let output_size = if is_vegas {
                     (instance_data.params.get_f64(Params::OutputWidth).unwrap_or_default() as usize, instance_data.params.get_f64(Params::OutputHeight).unwrap_or_default() as usize)
@@ -905,6 +932,7 @@ impl Execute for GyroflowPlugin {
                         language:                 param_set.parameter("Language")?,
                         lens_profile_list:        param_set.parameter("LensProfileList")?,
                         resolve_scaling:          param_set.parameter("ResolveScaling")?,
+                        host_desqueeze:           param_set.parameter("HostDesqueeze")?,
 
                         loaded_project:           param_set.parameter("LoadedProject")?,
                         loaded_lens:              param_set.parameter("LoadedLens")?,
@@ -944,6 +972,8 @@ impl Execute for GyroflowPlugin {
                         crop_to_timeline_window:     true,
                         // Read from Resolve, or as chosen, at the first render (see `InstanceData::host_scaling`)
                         host_scaling:                HostScaling::Fit,
+                        // Read from Resolve, or as chosen, at the first render (see `InstanceData::host_par`)
+                        host_par:                    1.0,
                         has_motion:                  false,
                         keyframable_params: Arc::new(RwLock::new(KeyframableParams {
                             use_gyroflows_keyframes: param_set.parameter::<Bool>("UseGyroflowsKeyframes")?.get_value()?,
@@ -1026,6 +1056,10 @@ impl Execute for GyroflowPlugin {
                     if lens_stretch_follows {
                         let scaling = instance_data.host_scaling();
                         instance_data.plugin.set_host_scaling(&mut instance_data.params, &self.gyroflow_plugin.manager_cache, scaling);
+                    }
+                    if matches!(param, Params::HostDesqueeze | Params::SqueezeRatio | Params::CustomSqueezeRatio | Params::VerticalSqueezeRatio | Params::InputVerticalStretch) {
+                        let par = instance_data.host_par();
+                        instance_data.plugin.set_host_par(&mut instance_data.params, &self.gyroflow_plugin.manager_cache, par);
                     }
 
                     let user_edited = in_args.get_change_reason()? == Change::UserEdited;
@@ -1192,6 +1226,16 @@ impl Execute for GyroflowPlugin {
                                     scaling.set_default(0)?;
                                     let _ = scaling.set_script_name(name);
                                     <Bool as RawSetter<_>>::set_at(&mut scaling, c"OfxParamPropAnimates".as_ptr(), 0, &false)?;
+
+                                    let (name, label, hint) = HOST_DESQUEEZE;
+                                    let mut desqueeze = param_set.param_define_choice(name)?;
+                                    desqueeze.set_parent(id)?;
+                                    desqueeze.set_label(lang.text(label))?;
+                                    desqueeze.set_hint(lang.text(hint))?;
+                                    desqueeze.set_choices(&HOST_DESQUEEZE_OPTIONS.iter().map(|x| lang.text(x)).collect::<Vec<_>>())?;
+                                    desqueeze.set_default(0)?;
+                                    let _ = desqueeze.set_script_name(name);
+                                    <Bool as RawSetter<_>>::set_at(&mut desqueeze, c"OfxParamPropAnimates".as_ptr(), 0, &false)?;
                                 }
                                 if follows_video_speed {
                                     let mut border = param_set.param_define_boolean("DistortionAwareBorder")?;
