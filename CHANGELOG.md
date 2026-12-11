@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1
+
+- OpenFX in Resolve: anamorphic clips that Resolve de-squeezes before the effect (a Pixel Aspect Ratio set in Clip Attributes, e.g. 1.5) now work. The plugin used to expect the squeezed clip in Resolve's buffer, so with a PAR set it mapped the lens and gyro onto the wrong pixels. The new **De-squeeze before effect** control (Auto, No, Yes) tells it how the clip arrives. Auto reads the clip's PAR from Resolve (Resolve Studio with external scripting set to Local); Yes uses the Input horizontal and vertical stretch. The stabilization stays in the recorded pixels, where the camera's IBIS shift and roll are a plain move of the sensor, and the de-squeeze is applied last. So IBIS is undone the same way whether Resolve de-squeezes before the effect or a Transform does it after, for any squeeze ratio, horizontal or vertical. The crop guide and the zoom limits with Scale full frame with crop follow the clip's place in the buffer.
+- Smoothness now defaults to 12 for newly loaded clips (was 50). A default saved with **Save as default** still wins.
+
 ## 1.2.0
 
 - OpenFX: Generic profile handles anamorphic lenses. **Anamorphic squeeze** (None, 1.25x, 1.33x, 1.5x, 1.55x, 1.6x, 1.65x, 1.8x, 2x or Custom) and **Squeeze direction** (Horizontal, or Vertical for a vertical anamorphic lens and Vertiscope) give the lens a focal length that many times shorter across the squeeze, on the recorded sensor's axis, the way a calibrated anamorphic profile does. Lens focal (mm) is the spherical axis's. Picking a squeeze sets Input horizontal/vertical stretch for Resolve scaling, as loading a profile does. The method follows the NiYien Gyroflow fork's lens groups (squeeze ratio plus a squeeze direction separate from the lens).
