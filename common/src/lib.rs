@@ -23,6 +23,9 @@ pub use lru;
 
 pub type PluginResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+/// The smoothness a newly loaded video gets (the core's own is 0.5), unless "Save as default" saved one
+/// (`default.gyroflow`, see `GyroflowPluginBase::has_default_preset`). The Smoothness slider shows it times 100
+pub const DEFAULT_SMOOTHNESS: f64 = 0.12;
 
 #[derive(Debug, Copy, Clone, Hash, PartialEq, PartialOrd, Eq, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Params {
@@ -290,6 +293,13 @@ impl GyroflowPluginBase {
         }
     }
 
+    /// Whether a "Save as default" preset (`default.gyroflow`) is there, which the core applies to every newly loaded video
+    /// (see `StabilizationManager::load_video_file`, which looks in the same two places)
+    pub fn has_default_preset() -> bool {
+        gyroflow_core::settings::data_dir().join("lens_profiles").join("default.gyroflow").exists()
+            || gyroflow_core::lens_profile_database::LensProfileDatabase::get_path().join("default.gyroflow").exists()
+    }
+
     /// A host pixel aspect, `1` where it isn't one (see `GyroflowPluginBaseInstance::host_par`)
     pub fn valid_par(par: f64) -> f64 {
         if par.is_finite() && par > 0.1 && par < 10.0 { par } else { 1.0 }
@@ -541,7 +551,7 @@ impl GyroflowPluginBase {
                 ParameterType::Select   { id: "ManualSqueezeDirection", label: "Squeeze direction",          hint: "The axis of the recorded sensor the lens squeezes, before Video rotation. Horizontal: the lens upright on the camera, also with the camera on its side. Vertical: a vertical anamorphic lens, or Vertiscope (the camera turned 90 degrees and the lens turned back on its mount); set Video rotation to turn the frame upright.", options: vec!["Horizontal", "Vertical (Vertiscope)"], default: "Horizontal" },
             ] },
             ParameterType::Group { id: "AdjustGroup", label: "Adjust parameters", opened: true, parameters: vec![
-                ParameterType::Slider   { id: "Smoothness",             label: "Smoothness",           hint: "Smoothness",                   min: 1.0,    max: 300.0, default: 50.0 },
+                ParameterType::Slider   { id: "Smoothness",             label: "Smoothness",           hint: "Smoothness",                   min: 1.0,    max: 300.0, default: DEFAULT_SMOOTHNESS * 100.0 },
                 ParameterType::Slider   { id: "ZoomLimit",              label: "Zoom limit",           hint: "Zoom limit",                   min: 51.0,   max: 300.0, default: 130.0 },
                 ParameterType::Slider   { id: "LensCorrectionStrength", label: "Lens correction",      hint: "Lens correction",              min: 0.0,    max: 100.0, default: 0.0 },
                 ParameterType::Slider   { id: "HorizonLockAmount",      label: "Horizon lock",         hint: "Horizon lock amount",          min: 0.0,    max: 100.0, default: 0.0 },
@@ -1791,6 +1801,10 @@ impl GyroflowPluginBaseInstance {
                     Ok(md) => {
                         if out_size != (0, 0) {
                             stab.params.write().output_size = out_size; // Default to timeline output size
+                        }
+                        // The core loads a saved default preset with the video, and with none leaves its own smoothness
+                        if !GyroflowPluginBase::has_default_preset() {
+                            stab.set_smoothing_param("smoothness", DEFAULT_SMOOTHNESS);
                         }
                         if let Some(preset_out_size) = stab.input_file.read().preset_output_size {
                             stab.params.write().output_size = preset_out_size;
