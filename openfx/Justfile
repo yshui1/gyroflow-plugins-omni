@@ -57,7 +57,9 @@ deploy:
 
     lipo {x86_64,aarch64}-apple-darwin/deploy/libgyroflow_ofx.dylib -create -output gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/MacOS/Gyroflow.dylib
     cp "{{justfile_directory()}}/res/Info.plist" gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/
-    cp "{{justfile_directory()}}/../LICENSE"     gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/
+    # In Contents/Resources so its signature is sealed in the bundle; in Contents/ it lives in xattrs that zip drops
+    mkdir -p gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Resources
+    cp "{{justfile_directory()}}/../LICENSE"     gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Resources/
 
     /usr/libexec/PlistBuddy -c "add CFBundleVersion string $version_short" gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Info.plist
     /usr/libexec/PlistBuddy -c "add CFBundleShortVersionString string $version" gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Info.plist
