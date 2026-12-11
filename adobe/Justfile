@@ -54,7 +54,7 @@ deploy:
     fi
 
     cd "{{TargetDir}}"
-    rm -Rf gyroflow-adobe-macos Gyroflow-Adobe-macos.dmg
+    rm -Rf gyroflow-adobe-macos Gyroflow-Adobe-macos.dmg Gyroflow-Adobe-macos.zip
     mkdir -p gyroflow-adobe-macos/Gyroflow.plugin/Contents/Resources
     mkdir -p gyroflow-adobe-macos/Gyroflow.plugin/Contents/MacOS
 

@@ -52,7 +52,7 @@ deploy:
     fi
 
     cd "{{TargetDir}}"
-    rm -Rf gyroflow-ofx-macos Gyroflow-OpenFX-macos.dmg
+    rm -Rf gyroflow-ofx-macos Gyroflow-OpenFX-macos.dmg Gyroflow-OpenFX-macos.zip
     mkdir -p gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/MacOS
 
     lipo {x86_64,aarch64}-apple-darwin/deploy/libgyroflow_ofx.dylib -create -output gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/MacOS/Gyroflow.dylib
