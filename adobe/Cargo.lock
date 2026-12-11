@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "gyroflow_adobe"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "after-effects",
  "bincode",
