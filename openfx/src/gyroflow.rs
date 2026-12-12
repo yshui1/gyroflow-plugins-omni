@@ -75,7 +75,7 @@ fn lens_profile_options() -> Vec<&'static str> {
 const RESOLVE_SCALING: (&str, &str, &str) = ("ResolveScaling", "Resolve scaling", "How DaVinci Resolve fits the clip in the timeline: the project's Mismatched resolution files setting, or the clip's own Scaling in the Inspector. Auto reads it from Resolve (needs Resolve Studio with external scripting set to Local), and uses Scale entire image to fit when it can't.");
 const RESOLVE_SCALING_OPTIONS: [&str; 4] = ["Auto (from Resolve)", "Scale entire image to fit", "Scale full frame with crop", "Stretch frame to all corners"];
 const HOST_DESQUEEZE: (&str, &str, &str) = ("HostDesqueeze", "De-squeeze before effect", "Whether DaVinci Resolve de-squeezes the clip before this effect, with the clip's Pixel Aspect Ratio in Clip Attributes. Auto reads the PAR from Resolve (needs Resolve Studio with external scripting set to Local). The stabilization is the same either way: the camera's IBIS shift and roll are undone on the recorded pixels, and the de-squeeze is applied last.");
-const HOST_DESQUEEZE_OPTIONS: [&str; 3] = ["Auto (clip pixel aspect from Resolve)", "No: square pixels, de-squeezed after the effect", "Yes: by the Input horizontal and vertical stretch"];
+const HOST_DESQUEEZE_OPTIONS: [&str; 3] = ["Auto (clip pixel aspect from Resolve)", "No: square pixels, de-squeezed after the effect", "Yes: by the Input stretch, or the lens profile's"];
 const DISTORTION_AWARE_BORDER: (&str, &str, &str) = ("DistortionAwareBorder", "Distortion-Aware Border", "Use the lens distortion model for the stabilization border. RS Compen. Only always uses rectangular geometry.");
 const ROLLING_SHUTTER_GROUP: (&str, &str, &str) = ("RollingShutterGroup", "Rolling Shutter", "");
 const ROLLING_SHUTTER_TOGGLES: [(&str, &str, &str); 2] = [
@@ -443,7 +443,7 @@ impl InstanceData {
         }
         match self.params.get_i32(Params::HostDesqueeze).unwrap_or(0) {
             1 => 1.0,
-            2 => GyroflowPluginBase::get_squeeze(&self.params) / GyroflowPluginBase::get_vertical_stretch(&self.params),
+            2 => GyroflowPluginBaseInstance::lens_par(&self.params),
             _ => {
                 let source = self.source_media_path.get_value().unwrap_or_default();
                 crate::fuscript::resolve_scaling().and_then(|x| x.par_for_clip(&source)).unwrap_or(self.plugin.host_par)
