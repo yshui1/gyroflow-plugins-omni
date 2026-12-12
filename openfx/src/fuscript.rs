@@ -23,6 +23,9 @@ pub struct ResolveScalingInfo {
     /// The pixel aspect of the clip under the playhead (its Clip Attributes PAR), as a stretch of its width: Resolve
     /// de-squeezes the clip by it before the effect. `None` when it can't be told
     pub item_par: Option<f64>,
+    /// The files of the timeline's other clips with their pixel aspects (up to 200), for the ones rendered
+    /// without the playhead on them: a thumbnail, or a render started right after the project was opened
+    pub pars: Vec<(String, f64)>,
 }
 impl ResolveScalingInfo {
     /// The scaling of the clip of `source_path`: its own when it's the one under the playhead, the timeline's otherwise
@@ -33,10 +36,12 @@ impl ResolveScalingInfo {
         }
     }
 
-    /// The pixel aspect Resolve gives the clip of `source_path` before the effect, when it's the one under the playhead
+    /// The pixel aspect Resolve gives the clip of `source_path` before the effect: the one under the playhead, or else
+    /// another one of the timeline
     pub fn par_for_clip(&self, source_path: &str) -> Option<f64> {
-        if source_path.is_empty() || !GyroflowPluginBase::same_file(&self.item_path, source_path) { return None; }
-        self.item_par
+        if source_path.is_empty() { return None; }
+        if GyroflowPluginBase::same_file(&self.item_path, source_path) { return self.item_par; }
+        self.pars.iter().find(|(path, _)| GyroflowPluginBase::same_file(path, source_path)).map(|(_, par)| *par)
     }
 
     /// A clip's PAR as Resolve's Clip Attributes name it: a number ("1.5", "1.33"), "Square", or "Cinemascope" (2x).
@@ -51,7 +56,7 @@ impl ResolveScalingInfo {
 
     /// Parses the output of `SCALING_SCRIPT`: the timeline setting, the item's Scaling and file, then the values of
     /// resolve.SCALE_USE_PROJECT, _CROP, _FIT, _FILL and _STRETCH (`nil` where the API doesn't have them), then the
-    /// clip's PAR
+    /// clip's PAR, then a `PAR|file` line for each of the timeline's clips
     fn parse(stdout: &str) -> Option<Self> {
         let lines = stdout.lines().map(str::trim).collect::<Vec<_>>();
         if lines.len() < 3 { return None; }
@@ -66,7 +71,11 @@ impl ResolveScalingInfo {
             else { let _ = center_crop; Some(None) }
         });
         let item_par = lines.get(8).and_then(|x| Self::parse_par(x));
-        Some(Self { timeline: HostScaling::from_resolve_setting(lines[0]), item_path: replace_frame_count(lines[2]), item, item_par })
+        let pars = lines.iter().skip(9).filter_map(|x| {
+            let (par, path) = x.split_once('|')?;
+            Some((replace_frame_count(path), Self::parse_par(par)?))
+        }).collect();
+        Some(Self { timeline: HostScaling::from_resolve_setting(lines[0]), item_path: replace_frame_count(lines[2]), item, item_par, pars })
     }
 }
 
@@ -75,7 +84,13 @@ const SCALING_SCRIPT: &str = "r = Resolve(); tl = r:GetProjectManager():GetCurre
     it = tl:GetCurrentVideoItem(); mp = it and it:GetMediaPoolItem();
     print(it and it:GetProperty('Scaling') or ''); print(mp and mp:GetClipProperty()['File Path'] or '');
     print(r.SCALE_USE_PROJECT); print(r.SCALE_CROP); print(r.SCALE_FIT); print(r.SCALE_FILL); print(r.SCALE_STRETCH);
-    print(mp and mp:GetClipProperty()['PAR'] or '')";
+    print(mp and mp:GetClipProperty()['PAR'] or '');
+    local seen, n = {}, 0;
+    for t = 1, tl:GetTrackCount('video') do for _, i in ipairs(tl:GetItemListInTrack('video', t) or {}) do
+        local m = n < 200 and i:GetMediaPoolItem();
+        local f = m and m:GetClipProperty('File Path') or '';
+        if f ~= '' and not seen[f] then seen[f] = true; n = n + 1; print(tostring(m:GetClipProperty('PAR')) .. '|' .. f) end
+    end end";
 
 struct ScalingQuery { info: Option<ResolveScalingInfo>, asked: Option<Instant>, running: bool, failed: bool }
 static SCALING_QUERY: Mutex<ScalingQuery> = Mutex::new(ScalingQuery { info: None, asked: None, running: false, failed: false });
@@ -85,9 +100,14 @@ static SCALING_QUERY: Mutex<ScalingQuery> = Mutex::new(ScalingQuery { info: None
 /// the playhead is rendered again. `None` until the first read, and when external scripting isn't available
 pub fn resolve_scaling() -> Option<ResolveScalingInfo> {
     const EVERY: Duration = Duration::from_secs(5);
+    static NOT_FOUND: std::sync::Once = std::sync::Once::new();
+    if !CurrentFileInfo::is_available() {
+        NOT_FOUND.call_once(|| log::warn!("fuscript wasn't found next to {:?} or in {:?}: Resolve's scaling and the clips' pixel aspect can't be read", std::env::current_exe(), std::env::current_dir()));
+        return None;
+    }
     let mut query = SCALING_QUERY.lock();
     let due = query.asked.is_none_or(|t| t.elapsed() >= if query.failed { EVERY * 12 } else { EVERY });
-    if due && !query.running && CurrentFileInfo::is_available() {
+    if due && !query.running {
         query.running = true;
         query.asked = Some(Instant::now());
         std::thread::spawn(|| {
@@ -102,6 +122,7 @@ pub fn resolve_scaling() -> Option<ResolveScalingInfo> {
                 let mut query = SCALING_QUERY.lock();
                 query.running = false;
                 query.failed = read.is_none();
+                if query.failed { log::warn!("Resolve's scaling and the clips' pixel aspect couldn't be read (is external scripting set to Local?)"); }
                 let changed = read.is_some() && query.info != read;
                 if read.is_some() { query.info = read.clone(); }
                 changed
@@ -138,23 +159,29 @@ pub struct CurrentFileInfo {
     pub pixel_aspect_ratio: String
 }
 impl CurrentFileInfo {
+    /// Resolve's script interpreter, found from its executable. Its working directory is only Resolve's own folder when
+    /// it was started by its shortcut: started by another app, or by opening a project file, it has that one's
     pub fn get_fuscript() -> Option<std::path::PathBuf> {
-        if cfg!(target_os = "windows") {
-            Some(std::path::Path::new("fuscript.exe").to_path_buf())
+        let exe_dir = std::env::current_exe().ok().and_then(|x| x.parent().map(|x| x.to_path_buf()));
+        Self::find_fuscript(exe_dir.as_deref())
+    }
+    fn find_fuscript(exe_dir: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        let places: &[&str] = if cfg!(target_os = "windows") {
+            &["fuscript.exe"]
         } else if cfg!(target_os = "macos") {
-            Some(std::path::Path::new("../Libraries/Fusion/fuscript").to_path_buf())
+            &["../Libraries/Fusion/fuscript"]
         } else if cfg!(target_os = "linux") {
-            let p1 = std::path::Path::new("../libs/Fusion/fuscript");
-            let p2 = std::path::Path::new("./libs/Fusion/fuscript");
-            if p1.exists() { return Some(p1.to_path_buf()); }
-            if p2.exists() { return Some(p2.to_path_buf()); }
-            None
+            &["../libs/Fusion/fuscript", "./libs/Fusion/fuscript"]
         } else {
-            None
-        }
+            &[]
+        };
+        // Then in the working directory, where it was looked for before
+        exe_dir.into_iter().chain([std::path::Path::new("")])
+            .flat_map(|dir| places.iter().map(move |x| dir.join(x)))
+            .find(|x| x.exists())
     }
     pub fn is_available() -> bool {
-        Self::get_fuscript().map(|x| x.exists()).unwrap_or_default()
+        Self::get_fuscript().is_some()
     }
     /// Makes Resolve render the clip under the playhead again, by setting one of its properties to what it is
     pub fn trigger_render() {
@@ -168,7 +195,8 @@ impl CurrentFileInfo {
     }
     pub fn query(current_file_info: Arc<Mutex<Option<Self>>>, current_file_info_pending: Arc<AtomicBool>) {
         std::thread::spawn(move || {
-            let mut cmd = std::process::Command::new(Self::get_fuscript().unwrap());
+            let Some(fuscript) = Self::get_fuscript() else { return; };
+            let mut cmd = std::process::Command::new(fuscript);
             #[cfg(target_os = "windows")]
             { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); } // CREATE_NO_WINDOW
 
@@ -243,7 +271,31 @@ impl CurrentFileInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::{ replace_frame_count, ResolveScalingInfo, HostScaling };
+    use super::{ replace_frame_count, CurrentFileInfo, ResolveScalingInfo, HostScaling };
+
+    /// Resolve started by another app has that app's working directory (OmniCineControl, 2026-12-11): the PAR of 2x clips
+    /// was never read, and they were stabilized as if they were square
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn finds_fuscript_next_to_resolve() {
+        let dir = std::env::temp_dir().join(format!("gyroflow-fuscript-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(CurrentFileInfo::find_fuscript(Some(&dir)), None);
+        std::fs::write(dir.join("fuscript.exe"), b"").unwrap();
+        assert_eq!(CurrentFileInfo::find_fuscript(Some(&dir)), Some(dir.join("fuscript.exe")));
+        assert_eq!(CurrentFileInfo::find_fuscript(None), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_the_pixel_aspect_of_the_other_clips() {
+        let info = ResolveScalingInfo::parse("scaleToCrop\n0\nC:/a.mxf\n0\n1\n2\n3\n4\n2.0\n1.5|C:/a.mxf\n2.0|C:/b.mxf\nSquare|C:/c.mxf\nnil|C:/d.mxf\n").unwrap();
+        assert_eq!(info.par_for_clip("C:/a.mxf"), Some(2.0)); // the clip under the playhead first
+        assert_eq!(info.par_for_clip("C:/b.mxf"), Some(2.0));
+        assert_eq!(info.par_for_clip("C:/c.mxf"), Some(1.0));
+        assert_eq!(info.par_for_clip("C:/d.mxf"), None);
+        assert_eq!(info.par_for_clip(""), None);
+    }
 
     #[test]
     fn reads_the_pixel_aspect_of_the_clip() {

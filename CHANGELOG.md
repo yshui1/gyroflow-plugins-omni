@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- OpenFX in Resolve: **Resolve scaling** and **De-squeeze before effect** on Auto now work however Resolve was started. The plugin looked for Resolve's `fuscript` in the working directory, which is Resolve's own folder only when it's started from its shortcut. Started by another app, it wasn't found, and without a word the clip was taken to have square pixels, fitted to the timeline: a 2x clip with its PAR set was stabilized, IBIS roll included, in the wrong proportions. `fuscript` is now found next to Resolve's executable, and the log says when it can't be found or Resolve can't be read.
+- OpenFX in Resolve: Auto reads the pixel aspect of all the timeline's clips (up to 200), not only of the one under the playhead.
+- OpenFX in Resolve: **De-squeeze before effect** on Yes takes the squeeze from the loaded lens profile while the Input stretch controls are at 1x. Loading a profile sets them to 1x with Scale full frame with crop, so Yes did nothing there.
+
 ## 1.2.1
 
 - OpenFX in Resolve: anamorphic clips that Resolve de-squeezes before the effect (a Pixel Aspect Ratio set in Clip Attributes, e.g. 1.5) now work. The plugin used to expect the squeezed clip in Resolve's buffer, so with a PAR set it mapped the lens and gyro onto the wrong pixels. The new **De-squeeze before effect** control (Auto, No, Yes) tells it how the clip arrives. Auto reads the clip's PAR from Resolve (Resolve Studio with external scripting set to Local); Yes uses the Input horizontal and vertical stretch. The stabilization stays in the recorded pixels, where the camera's IBIS shift and roll are a plain move of the sensor, and the de-squeeze is applied last. So IBIS is undone the same way whether Resolve de-squeezes before the effect or a Transform does it after, for any squeeze ratio, horizontal or vertical. The crop guide and the zoom limits with Scale full frame with crop follow the clip's place in the buffer.

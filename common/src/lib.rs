@@ -941,6 +941,15 @@ impl GyroflowPluginBaseInstance {
         (GyroflowPluginBase::valid_par(self.host_par) - 1.0).abs() > 0.001
     }
 
+    /// The pixel aspect of a clip the host de-squeezes by the lens's squeeze: the stretch controls', or the loaded
+    /// profile's where they have none - with the clip scaled to fill the timeline, loading one sets them to 1
+    /// (`lens_stretch_for`), and the host would be taken not to de-squeeze at all
+    pub fn lens_par(params: &dyn GyroflowPluginParams) -> f64 {
+        let (horizontal, vertical) = (GyroflowPluginBase::get_squeeze(params), GyroflowPluginBase::get_vertical_stretch(params));
+        if (horizontal - 1.0).abs() > 0.001 || (vertical - 1.0).abs() > 0.001 { return horizontal / vertical; }
+        Self::profile_stretch(&params.get_string(Params::EmbeddedLensProfile).unwrap_or_default()).map_or(1.0, |(h, v)| h / v)
+    }
+
     /// The stretch of the host's picture after the effect, (x, y): the lens's squeeze from the stretch controls when the
     /// host hands recorded pixels, none when it de-squeezed the clip before the effect already (`host_par`)
     pub fn stretch_after_effect(&self, params: &dyn GyroflowPluginParams) -> (f64, f64) {
@@ -3299,6 +3308,20 @@ mod tests {
         assert_eq!(GyroflowPluginBase::render_geometry_placed((4992, 3328), 0.0, (5184, 2160), (5184, 2160), false, true, true, HostScaling::Crop, 1.0),
                    GyroflowPluginBase::render_geometry_scaled((4992, 3328), 0.0, (5184, 2160), (5184, 2160), false, true, true, HostScaling::Crop));
         assert!(!inst.keep_clip_frame(&plain, (4992, 3328), 0.0, (5184, 2160)));
+    }
+
+    #[test]
+    fn lens_par_falls_back_to_the_profile() {
+        let mut params = params();
+        GyroflowPluginBase::set_input_horizontal_stretch(&mut params, 1.0).unwrap();
+        GyroflowPluginBase::set_input_vertical_stretch(&mut params, 1.0).unwrap();
+        params.set_string(Params::EmbeddedLensProfile, "").unwrap();
+        assert_eq!(GyroflowPluginBaseInstance::lens_par(&params), 1.0);
+        params.set_string(Params::EmbeddedLensProfile, r#"{"calib_dimension":{"w":9984,"h":3328},"input_horizontal_stretch":2.0,"input_vertical_stretch":1.0}"#).unwrap();
+        assert_eq!(GyroflowPluginBaseInstance::lens_par(&params), 2.0);
+        // Set by hand, the controls win
+        GyroflowPluginBase::set_input_horizontal_stretch(&mut params, 1.5).unwrap();
+        assert_eq!(GyroflowPluginBaseInstance::lens_par(&params), 1.5);
     }
 
     #[test]
