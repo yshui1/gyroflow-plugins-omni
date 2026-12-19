@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
 - Added **Translation stabilization**: reduces the shake of the camera's position (footsteps, sway, forward and back bobbing), which motion data can't show. It's measured from the video, and the new checkbox switches it. Ported from the NiYien Gyroflow fork.
   - In Resolve, click **Analyze translation** below the checkbox. It reads the whole clip, whatever part of it is on the timeline, shows its progress (in a window with Cancel on Windows and macOS), and the measurement is saved in the Resolve project with the effect. Gyroflow has to be first in the node tree, as the nodes before it change the picture it measures. On a timeline slower than the clip, or on a retimed clip, some frames can't be read and it says so.
