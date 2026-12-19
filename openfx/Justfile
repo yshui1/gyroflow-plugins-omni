@@ -60,6 +60,8 @@ deploy:
     # In Contents/Resources so its signature is sealed in the bundle; in Contents/ it lives in xattrs that zip drops
     mkdir -p gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Resources
     cp "{{justfile_directory()}}/../LICENSE"     gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Resources/
+    # The icon of the analysis's progress window (mac_progress.rs)
+    cp "{{justfile_directory()}}/res/GyroflowOmni.icns" gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Resources/
 
     /usr/libexec/PlistBuddy -c "add CFBundleVersion string $version_short" gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Info.plist
     /usr/libexec/PlistBuddy -c "add CFBundleShortVersionString string $version" gyroflow-ofx-macos/GyroflowOmni.ofx.bundle/Contents/Info.plist

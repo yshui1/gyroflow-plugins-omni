@@ -7,6 +7,8 @@ use std::cell::Cell;
 use std::ffi::{ CString, c_char, c_void };
 use std::sync::atomic::{ AtomicPtr, Ordering::Relaxed };
 use super::gyroflow;
+#[cfg(target_os = "macos")]
+use super::mac_progress as window;
 pub use super::gyroflow::{ api_version, module_name, name, new_instance, plugin_version };
 
 #[repr(C)]
@@ -34,18 +36,20 @@ pub extern "C" fn main_entry(action: ofx::CharPtr, handle: ofx::VoidPtr, in_args
     result
 }
 
-/// The progress of something the effect does in the action it's in, gone when dropped. The host's own, except on Windows:
-/// Resolve says it shows one there but doesn't, and with the action in its UI thread its window stands still
+/// The progress of something the effect does in the action it's in, gone when dropped. The host's own, except on Windows
+/// and macOS: Resolve says it shows one but doesn't, and with the action in its UI thread its window stands still
 pub struct Progress {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     window: Option<window::Window>,
     suite: Option<(&'static ProgressSuiteV1, *mut c_void)>,
     cancelled: Cell<bool>,
 }
 impl Progress {
-    pub fn start(label: &str) -> Self {
-        #[cfg(target_os = "windows")]
-        if let Some(window) = window::Window::open(label) {
+    /// `cancel` is what the button says where the system has no word of its own for it (macOS)
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    pub fn start(label: &str, cancel: &str) -> Self {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(window) = window::Window::open(label, cancel) {
             return Self { window: Some(window), suite: None, cancelled: Cell::new(false) };
         }
         let effect = EFFECT.get();
@@ -54,7 +58,7 @@ impl Progress {
         let started = suite.and_then(|s| s.start).is_some_and(|f| unsafe { f(effect, label.as_ptr()) } == 0);
         if !started { log::info!("The host shows no progress"); }
         Self {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             window: None,
             suite: suite.filter(|_| started).map(|s| (s, effect)),
             cancelled: Cell::new(false),
@@ -63,12 +67,12 @@ impl Progress {
     /// `progress` is 0 to 1
     pub fn update(&self, progress: f64) {
         const REPLY_NO: ofx::Int = 13; // kOfxStatReplyNo, the user cancelled it
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(window) = &self.window { window.set(progress); }
         if let Some((s, effect)) = self.suite && let Some(f) = s.update && unsafe { f(effect, progress) } == REPLY_NO { self.cancelled.set(true); }
     }
     pub fn cancelled(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(window) = &self.window && window.cancelled() { self.cancelled.set(true); }
         self.cancelled.get()
     }
@@ -98,7 +102,7 @@ mod window {
 
     pub struct Window(IProgressDialog);
     impl Window {
-        pub fn open(label: &str) -> Option<Self> {
+        pub fn open(label: &str, _cancel: &str) -> Option<Self> {
             unsafe {
                 // No owner: the window would be bound to the host's, which doesn't answer until this is over
                 let window = || -> windows::core::Result<IProgressDialog> {

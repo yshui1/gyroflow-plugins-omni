@@ -52,6 +52,8 @@ effect, and changing it recalculates stabilization without affecting copied inst
 
 Use **Input horizontal stretch** in the plugin parameters to select a common anamorphic ratio or **Custom** for a value from `1.0x` to `2.0x`. Loading a lens profile or project initializes this control from the lens profile's `input_horizontal_stretch` within that range; values without a matching preset select **Custom**. You can adjust it afterward, and saved effects retain manual overrides. Internal parameter IDs remain unchanged for compatibility. The hidden `SqueezeBorder` parameter exposes the centered auto-crop region as JSON for host integrations. In Resolve's Edit and Color pages, stabilization and auto zoom fit that region to the timeline render, including after a project is reopened.
 
+When the clip is stabilized with the camera's own lens data (Sony), set the stretch for an anamorphic lens: the camera doesn't know of the squeeze and describes a spherical lens. The stretch then also goes into the lens itself, so the gyro and IBIS corrections, roll included, fit the squeezed picture. Use the lens's real ratio if it isn't the marked one (a 1.5x lens may be 1.55x). While both stretches are at 1x, the clip's Pixel Aspect Ratio in Resolve's Clip Attributes is taken for the squeeze, when **De-squeeze before effect** has it (Auto needs Resolve Studio with external scripting set to Local). An anamorphic lens profile has its squeeze already, and the stretch doesn't change it.
+
 **Input vertical stretch** uses the same preset dropdown and optional Custom slider as horizontal stretch, initialized from the profile's `input_vertical_stretch` on fresh lens/project loads. Values saved by the earlier slider-only build migrate automatically; switching between presets preserves the custom value. Both axes refer to recorded pixels before video rotation; manual edits are saved with the effect. For the Sony vertical 1.5x setup, use horizontal 1.0x and vertical 1.5x, with the existing 270-degree rotations. Either stretch axis enables anamorphic framing.
 
 The border guide is a centered rectangle in recorded source pixels. It accounts for both stretch axes and quarter-turn video rotation, cropping width or height to match the timeline after desqueeze. At 3240x3840 output, the border guide covers the full 3840x2160 recorded frame; stabilization may still zoom to cover motion. Apply desqueeze separately in Resolve. OFX always retains the recorded source dimensions when locating the clip in Resolve's buffers. It does not enlarge them by the profile stretch factors; this prevents side bars from being sampled as video. Quarter-turn processing also compensates the camera calibration's unequal focal axes in the internal output aspect, preserving squeezed pixel proportions. Resolve handles the final desqueeze.
@@ -72,6 +74,17 @@ You can also apply the plugin on the Edit or Color page - it should work faster 
 
 In DaVinci Resolve, go to the `Gyroflow (Omni)` plugin settings. Select the `.gyroflow` file in the `Project file` entry.
 If your video file is from GoPro 8+, DJI or Insta360, you can also select video file directly. If it's from Sony or it's BRAW - you can also select the video file directly, but you need to load lens profile or preset after that.
+
+### Which lens is used
+
+1. **Generic profile**, when you switched it on.
+2. The lens profile or preset you loaded or selected, or a Gyroflow project's own lens.
+3. A matching anamorphic profile: the same camera, lens, focal length, size and frame rate.
+4. The camera's own lens data, when it has the lens's distortion (Sony, X-OCN included).
+5. Another matching profile, or a zoom profile of your folder that covers the clip.
+6. **Generic profile** by itself, when the clip has its focal length.
+
+A profile is only matched when its focal length fits the camera's, within 10 %. Recording modes of the same size and frame rate may use different areas of the sensor: on the FX5, 3840x2160 is 4440 pixels of it across, and 3840 in X-OCN. Loading such a profile yourself is still possible, but it won't fit.
 
 ### Zoom lens profiles
 
@@ -103,6 +116,14 @@ For a lens without electronic contacts, the frames have no lens data. Select a l
 and opens it in the app, because the app can't read the DNG telemetry. The effect then uses that
 project, so **Reload project** applies the edits you save in Gyroflow.
 
+### Updates
+
+When a newer Gyroflow (Omni) app or plugin has been released, **Update available** appears at the top of
+the Inspector with the new version. Click **Open Gyroflow to update** and install it from the app, then
+restart DaVinci Resolve if the plugin was updated. The plugin asks GitHub for the latest releases in the
+background, at most twice a day while that works. On Windows and Linux, app updates are only announced
+once the installed app is one that saves its version for the plugin (newer than 1.2.0).
+
 ### Generic profile
 
 For a lens without a profile, such as one without electronic contacts, open **Generic profile**, turn
@@ -111,9 +132,14 @@ uncalibrated rectilinear lens of that focal length. This works for video clips, 
 projects. When it's on, it replaces the clip's lens and any profile loaded with **Load preset/lens
 profile**. Turn it off to go back to them.
 
-- **Lens focal (mm)** and **Sensor width (mm)**: while the profile is off, the plugin fills these in
-  from the clip's metadata when the clip has it (Sony clips and SIGMA fp CinemaDNG with an electronic
-  lens). Your values stand while it's on.
+The plugin turns it on by itself when it loads a clip that has no lens profile (none matches, and the
+camera recorded no distortion data of its own) but records its focal length. Loading or selecting a lens
+profile, or a preset with one, turns it off. Once you switch it or change its settings yourself, the
+plugin leaves it as it is until you load a lens profile.
+
+- **Lens focal (mm)** and **Sensor width (mm)**: the plugin fills these in from the clip's metadata when
+  the clip has it (Sony clips and SIGMA fp CinemaDNG with an electronic lens). Once you turn the profile
+  on or change its settings yourself, your values stand.
 - **Sensor width (mm):** the width of the sensor area the clip records. When the clip reports it, the
   clip's value is used. Otherwise set it yourself: 36 for full frame, about 23.5 for APS-C or Super 35.
 - **Typical distortion for focal:** adds the barrel distortion typical of the focal length, from

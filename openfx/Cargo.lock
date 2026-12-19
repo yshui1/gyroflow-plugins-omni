@@ -1217,9 +1217,13 @@ name = "gyroflow-ofx"
 version = "1.2.1"
 dependencies = [
  "gyroflow-plugin-base",
+ "libc",
  "log",
+ "objc2-core-foundation",
  "ofx",
  "regex",
+ "serde_json",
+ "ureq",
  "windows 0.62.2",
  "winres",
 ]
