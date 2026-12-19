@@ -154,6 +154,8 @@ define_params!(ParamHandler {
         OutputSizeSwap      => output_swap:      ParamHandle<String>,
         OutputSizeToTimeline=> output_size_fit:  ParamHandle<String>,
         LoadedProject       => loaded_project:   ParamHandle<String>,
+        TranslationData     => translation_data: ParamHandle<String>,
+        AnalyzeTranslation  => analyze_translation: ParamHandle<String>,
         LoadedPreset        => loaded_preset:    ParamHandle<String>,
         LoadedLens          => loaded_lens:      ParamHandle<String>,
         LensCamera          => lens_camera:     ParamHandle<String>,
@@ -172,6 +174,7 @@ define_params!(ParamHandler {
         DistortionAwareBorder => distortion_aware_border: ParamHandle<bool>,
         ManualLens            => manual_lens:             ParamHandle<bool>,
         ManualDistortionAuto  => manual_distortion_auto:  ParamHandle<bool>,
+        TranslationStabilization => translation_stabilization: ParamHandle<bool>,
     ],
     f64s: [
         InputRotation         => input_rotation:           ParamHandle<Double>,
@@ -524,6 +527,49 @@ impl InstanceData {
             self.source_media_path.set_value(source_path.to_owned())?;
         }
         Ok(())
+    }
+
+    /// Measures the translation of the whole clip from the frames the host hands one after the other, while it shows the
+    /// progress (see `translation_analysis`)
+    fn analyze_translation(&mut self) -> std::result::Result<String, String> {
+        use translation_analysis::*;
+        let host = |e: Error| format!("{e:?}");
+        let stab = self.plugin.managers.iter().next().map(|(_, x)| x.clone()).ok_or("No clip is loaded")?;
+        let (video, fps, count) = { let p = stab.params.read(); (p.size, p.fps, p.frame_count) };
+        let range = self.source_clip.get_frame_range().map_err(host)?;
+        let host_fps = self.source_clip.get_frame_rate().unwrap_or(fps);
+        log::info!("Translation analysis: {count} frames at {fps}, the host has {} to {} at {host_fps}", range.min, range.max);
+        let times = HostTimes::new((range.min, range.max), host_fps, count, fps)?;
+        let mut analysis = TranslationAnalysis::start(stab, 0..count)?;
+        let language = self.params.language();
+        let progress = crate::host_progress::Progress::start(language.text("Analyzing translation..."));
+        while let Some(frame) = analysis.next_frame() {
+            let time = times.of(frame);
+            let image = match self.source_clip.get_image(time) {
+                Ok(x) => x,
+                Err(e) => { log::warn!("The host has no frame {frame}: {e:?}"); analysis.end_here(); break; }
+            };
+            let bounds = image.get_bounds().map_err(host)?;
+            let (w, h) = ((bounds.x2 - bounds.x1) as usize, (bounds.y2 - bounds.y1) as usize);
+            let depth = match image.get_pixel_depth().map_err(host)? {
+                BitDepth::Byte => PixelDepth::Byte,
+                BitDepth::Short => PixelDepth::Short,
+                BitDepth::Half => PixelDepth::Half,
+                _ => PixelDepth::Float,
+            };
+            // Outside a render the host hands the frames in its own memory, not the GPU's
+            let stride = image.get_row_bytes().map_err(host)?;
+            let data = image.get_data().map_err(host)? as *const u8;
+            if data.is_null() || stride <= 0 || w == 0 || h == 0 { return Err(format!("No picture at {time}")); }
+            let pixels = unsafe { std::slice::from_raw_parts(data, stride as usize * h) };
+            let rotation = self.params.get_f64_at_time(Params::InputRotation, TimeType::Frame(time)).unwrap_or_default();
+            let g = GyroflowPluginBase::render_geometry_placed(video, rotation, (w, h), (w, h), self.is_fusion_page, true, true, self.plugin.host_scaling, self.plugin.host_par);
+            analysis.feed(&HostFrame { pixels, size: (w, h, stride as usize), depth, rect: g.src_rect, rotation: g.kernel_rotation })?;
+            // Measuring what was tracked takes about a quarter as long as reading the frames
+            progress.update(analysis.progress() * 0.8);
+            if progress.cancelled() { return Err("Cancelled".into()); }
+        }
+        analysis.finish(|| progress.cancelled())
     }
 
     fn check_pending_file_info(&mut self, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>) -> Result<bool> {
@@ -901,6 +947,9 @@ impl Execute for GyroflowPlugin {
                         rolling_shutter_compensation: param_set.parameter("RollingShutterCompensation")?,
                         rolling_shutter_compensation_only: param_set.parameter("RollingShutterCompensationOnly")?,
                         distortion_aware_border:   param_set.parameter("DistortionAwareBorder")?,
+                        translation_stabilization: param_set.parameter("TranslationStabilization")?,
+                        translation_data:          param_set.parameter("TranslationData")?,
+                        analyze_translation:       param_set.parameter("AnalyzeTranslation")?,
                         manual_lens:               param_set.parameter("ManualLens")?,
                         manual_focal_length:       param_set.parameter("ManualFocalLength")?,
                         manual_sensor_width:       param_set.parameter("ManualSensorWidth")?,
@@ -1067,6 +1116,13 @@ impl Execute for GyroflowPlugin {
                         log::error!("param_changed error: {e:?}");
                         Error::InvalidAction
                     })?;
+                    if param == Params::AnalyzeTranslation && user_edited {
+                        let result = instance_data.analyze_translation();
+                        instance_data.plugin.translation_analysis_finished(&mut instance_data.params, result).map_err(|e| {
+                            log::error!("translation_analysis_finished error: {e:?}");
+                            Error::InvalidAction
+                        })?;
+                    }
                     // Chosen in the Inspector, the scaling sets the loaded profile's stretch again, where the Inspector shows it
                     if param == Params::ResolveScaling && user_edited {
                         instance_data.plugin.refresh_lens_stretch(&mut instance_data.params).map_err(|e| {

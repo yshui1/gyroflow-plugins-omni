@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added **Translation stabilization**: reduces the shake of the camera's position (footsteps, sway, forward and back bobbing), which motion data can't show. It's measured from the video, and the new checkbox switches it. Ported from the NiYien Gyroflow fork.
+  - In Resolve, click **Analyze translation** below the checkbox. It reads the whole clip, whatever part of it is on the timeline, shows its progress (on Windows, with Cancel), and the measurement is saved in the Resolve project with the effect. Gyroflow has to be first in the node tree, as the nodes before it change the picture it measures. On a timeline slower than the clip, or on a retimed clip, some frames can't be read and it says so.
+  - Or analyze in the Gyroflow Omni app (Motion data > Translation stabilization > Analyze) and save the project. All the plugins apply it.
+- A correction the app measured from the video ("Optical correction") now also applies to projects with an anamorphic lens. The plugins work in the recorded pixels with the lens's stretch at 1x, and the rounding alone made them take it for out of date.
+- Auto zoom on clips without rolling shutter correction (global shutter cameras such as the A9 III) now accounts for the IBIS/OIS shift on every point of the frame's edge, not only on the first one.
 - OpenFX in Resolve: **Resolve scaling** and **De-squeeze before effect** on Auto now work however Resolve was started. The plugin looked for Resolve's `fuscript` in the working directory, which is Resolve's own folder only when it's started from its shortcut. Started by another app, it wasn't found, and without a word the clip was taken to have square pixels, fitted to the timeline: a 2x clip with its PAR set was stabilized, IBIS roll included, in the wrong proportions. `fuscript` is now found next to Resolve's executable, and the log says when it can't be found or Resolve can't be read.
 - OpenFX in Resolve: Auto reads the pixel aspect of all the timeline's clips (up to 200), not only of the one under the playhead.
 - OpenFX in Resolve: **De-squeeze before effect** on Yes takes the squeeze from the loaded lens profile while the Input stretch controls are at 1x. Loading a profile sets them to 1x with Scale full frame with crop, so Yes did nothing there.

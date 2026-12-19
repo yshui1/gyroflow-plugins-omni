@@ -11,6 +11,7 @@ mod fsg2;
 mod lensfit;
 mod handoff;
 mod manual_lens;
+pub mod translation_analysis;
 pub use inspector_language::InspectorLanguage;
 
 pub use gyroflow_core::{ StabilizationManager, keyframes::*, stabilization::*, filesystem, gpu::* };
@@ -107,6 +108,9 @@ pub enum Params {
     ManualSqueeze,
     ManualCustomSqueeze,
     ManualSqueezeDirection,
+    TranslationStabilization,
+    AnalyzeTranslation,
+    TranslationData,
 }
 
 /// A legacy or newly loaded OFX instance still needs the clip's readout value.
@@ -522,11 +526,13 @@ impl GyroflowPluginBase {
         }
     }
 
-    pub fn get_param_definitions() -> [ParameterType; 16] {
+    pub fn get_param_definitions() -> [ParameterType; 17] {
         [
             ParameterType::HiddenString { id: "InstanceId" },
             ParameterType::HiddenString { id: "ProjectPath" },
             ParameterType::HiddenString { id: "ProjectData" },
+            // What Analyze measured (`translation_analysis`)
+            ParameterType::HiddenString { id: "TranslationData" },
             ParameterType::HiddenString { id: "EmbeddedLensProfile" },
             ParameterType::HiddenString { id: "EmbeddedPreset" },
             ParameterType::HiddenString { id: "SqueezeBorder" },
@@ -566,6 +572,8 @@ impl GyroflowPluginBase {
                 ParameterType::Slider   { id: "VideoSpeed",             label: "Video speed",          hint: "Use this slider to change video speed or keyframe it, instead of built-in speed changes in the editor", min: 0.0001, max: 1000.0, default: 100.0 },
                 ParameterType::Select   { id: "Zooming",                label: "Zooming",              hint: "Static zooming uses one crop for the clip. Dynamic zooming adapts the crop with a 4-second smoothing window.", options: vec!["Static zooming", "Dynamic zooming"], default: "Static zooming" },
                 ParameterType::Select   { id: "IntegrationMethod",      label: "Integration method",   hint: "IMU integration method", options: vec!["None", "Complementary", "VQF", "Simple gyro", "Simple gyro + accel", "Mahony", "Madgwick"], default: "VQF" },
+                ParameterType::Checkbox { id: "TranslationStabilization", label: "Translation stabilization", hint: "Reduce the shake of the camera's position (footsteps, sway, forward and back bobbing). Click Analyze translation first, or load a project it was analyzed in with the Gyroflow Omni app.", default: false },
+                ParameterType::Button   { id: "AnalyzeTranslation",     label: "Analyze translation",  hint: "Measure the shake of the camera's position from the clip, for Translation stabilization. Put this effect first in the node tree: what comes before it changes the picture it measures." },
                 ParameterType::Select   { id: "SqueezeRatio",       label: "Input horizontal stretch",       hint: "Initialized from input_horizontal_stretch in the lens profile. Describes the recorded sensor's horizontal axis before video rotation. Used with vertical stretch for anamorphic framing and the crop guide; does not de-squeeze the image.", options: vec!["1.0x (Default)", "1.25x", "1.3x", "1.33x", "1.5x", "1.6x", "1.7x", "1.8x", "1.85x", "2x", "Custom"], default: "1.0x (Default)" },
                 ParameterType::Slider   { id: "CustomSqueezeRatio", label: "Custom horizontal stretch", hint: "Custom horizontal stretch (1.0x - 2.0x), used when Input horizontal stretch is set to Custom", min: 1.0, max: 2.0, default: 1.3333 },
                 ParameterType::Select   { id: "VerticalSqueezeRatio", label: "Input vertical stretch", hint: "Initialized from input_vertical_stretch in the lens profile. Describes the recorded sensor's vertical axis before video rotation. Used for anamorphic framing and the crop guide; does not de-squeeze the image.", options: vec!["1.0x (Default)", "1.25x", "1.3x", "1.33x", "1.5x", "1.6x", "1.7x", "1.8x", "1.85x", "2x", "Custom"], default: "1.0x (Default)" },
@@ -903,6 +911,10 @@ impl GyroflowPluginBaseInstance {
         let _ = params.set_enabled(Params::RollingShutterReadout, loaded);
         let _ = params.set_enabled(Params::RollingShutterCompensationOnly, loaded);
         let _ = params.set_enabled(Params::DistortionAwareBorder, loaded);
+        // Only for a project that has it measured
+        let translation = loaded && self.managers.iter().next().is_some_and(|(_, stab)| Self::has_translation(stab));
+        let _ = params.set_enabled(Params::TranslationStabilization, translation);
+        let _ = params.set_enabled(Params::AnalyzeTranslation, loaded);
         let _ = params.set_enabled(Params::HorizonLockAmount, loaded);
         let _ = params.set_enabled(Params::HorizonLockRoll, loaded);
         //let _ = params.set_enabled(Params::PositionX, loaded);
@@ -1446,6 +1458,11 @@ impl GyroflowPluginBaseInstance {
                     v.invalidate_blocking_smoothing();
                     v.invalidate_blocking_zooming();
                 }
+                Params::TranslationStabilization => {
+                    Self::apply_translation_param(params, v);
+                    v.invalidate_blocking_smoothing();
+                    v.invalidate_blocking_zooming();
+                },
                 Params::Smoothness | Params::ZoomLimit | Params::HorizonLockAmount | Params::HorizonLockRoll |
                 Params::AdditionalPitch | Params::AdditionalYaw | Params::RecalculateKeyframes => {
                     v.invalidate_blocking_smoothing();
@@ -1464,6 +1481,8 @@ impl GyroflowPluginBaseInstance {
                 },
                 _ => { }
             }
+            // The readout and the orientations are what a translation is measured with: another's doesn't apply
+            if matches!(param, Params::RollingShutterCompensation | Params::RollingShutterReadout | Params::IntegrationMethod) { v.refresh_optical_correction(); }
             v.invalidate_blocking_undistortion();
             match param {
                 Params::VideoSpeed | Params::UseGyroflowsKeyframes | Params::RecalculateKeyframes => {
@@ -1560,6 +1579,27 @@ impl GyroflowPluginBaseInstance {
         Ok(serde_json::to_string(&project)?)
     }
 
+    /// The analysis is over: what it measured is in the stabilization and kept in the host's project, or `Err` has why not
+    pub fn translation_analysis_finished(&mut self, params: &mut dyn GyroflowPluginParams, result: Result<String, String>) -> PluginResult<()> {
+        let language = params.language();
+        match result {
+            Ok(data) => {
+                params.set_enabled(Params::TranslationStabilization, true)?;
+                params.set_bool(Params::TranslationStabilization, true)?;
+                params.set_string(Params::Status, language.text("OK"))?;
+                params.set_string(Params::TranslationData, &data)?;
+                let keyframes = params.get_bool(Params::UseGyroflowsKeyframes).unwrap_or_default();
+                self.recompute_for(params, Params::TranslationStabilization, keyframes);
+            }
+            Err(e) if e == "Cancelled" => { }
+            Err(e) => {
+                log::warn!("Translation analysis: {e}");
+                rfd::MessageDialog::new().set_title("Gyroflow (Omni)").set_description(format!("{}: {}", language.text("Analysis failed"), language.text(&e))).show();
+            }
+        }
+        Ok(())
+    }
+
     /// Whether an edit of `param` changes what the instance sets up its stabilization with (see `configure`), which it
     /// may only do to one of its own
     pub fn changes_stabilization(param: Params) -> bool {
@@ -1570,7 +1610,18 @@ impl GyroflowPluginBaseInstance {
             Params::RollingShutterCompensation | Params::RollingShutterReadout |
             Params::UseGyroflowsKeyframes | Params::RecalculateKeyframes |
             Params::OutputWidth | Params::OutputHeight | Params::OutputSizeSwap | Params::OutputSizeToTimeline |
-            Params::ToggleOverview | Params::DontDrawOutside | Params::Interpolation)
+            Params::ToggleOverview | Params::DontDrawOutside | Params::Interpolation |
+            Params::TranslationStabilization | Params::AnalyzeTranslation)
+    }
+
+    /// Whether the loaded project has a measurement for Translation stabilization
+    fn has_translation(stab: &StabilizationManager) -> bool {
+        stab.gyro.read().optical_translation.is_some()
+    }
+    /// Switches it as the parameter has it
+    fn apply_translation_param(params: &dyn GyroflowPluginParams, stab: &StabilizationManager) {
+        // Without a measurement there's nothing to switch, and the project's own setting stays for the app
+        if Self::has_translation(stab) && let Ok(v) = params.get_bool(Params::TranslationStabilization) { stab.set_optical_translation_enabled(v); }
     }
 
     fn zooming_window(params: &dyn GyroflowPluginParams) -> f64 {
@@ -1609,8 +1660,11 @@ impl GyroflowPluginBaseInstance {
         Self::update_rolling_shutter(params, stab);
         // Preserve stored-pixel geometry and the full source framing in anamorphic mode.
         // Use the public core API: upstream has no plugin-specific squeeze_ratio field.
-        stab.set_input_horizontal_stretch(1.0);
-        stab.set_input_vertical_stretch(1.0);
+        // The same rays, so what the app measured from the video still applies.
+        stab.restate_lens(|stab| {
+            stab.set_input_horizontal_stretch(1.0);
+            stab.set_input_vertical_stretch(1.0);
+        });
         self.pixel_focal_ratio = Self::read_pixel_focal_ratio(stab);
         stab.set_adaptive_zoom(Self::zooming_window(params));
         stab.set_fov_overview(params.get_bool(Params::ToggleOverview)?);
@@ -1641,6 +1695,12 @@ impl GyroflowPluginBaseInstance {
                 gyro.apply_transforms();
             }
         }
+
+        // What Analyze measured in this host project, on the clip as it's set up now
+        if let Ok(data) = params.get_string(Params::TranslationData) && translation_analysis::load(stab, &data) {
+            let _ = params.set_enabled(Params::TranslationStabilization, true);
+        }
+        Self::apply_translation_param(params, stab);
 
         if recompute {
             stab.invalidate_smoothing();
@@ -1678,11 +1738,12 @@ impl GyroflowPluginBaseInstance {
         let overview = gf_params.fov_overview == params.get_bool(Params::ToggleOverview).unwrap_or_default();
         let zooming = gf_params.adaptive_zoom_window == Self::zooming_window(params);
         drop(gf_params);
+        let translation = !Self::has_translation(stab) || params.get_bool(Params::TranslationStabilization).map_or(true, |v| stab.optical_translation_settings.read().enabled == v);
         let readout = Self::rolling_shutter_matches(params, stab);
         let integration = params.get_i32(Params::IntegrationMethod).map_or(true, |x| stab.gyro.read().integration_method == x as usize);
         let interpolation = stab.stabilization.read().interpolation as u32 == Self::interpolation(params) as u32;
 
-        keyframes && output_size && overview && zooming && readout && integration && interpolation
+        keyframes && output_size && overview && zooming && translation && readout && integration && interpolation
     }
 
     /// Gives the instance a stabilization of its own, under a new instance id, to change from now on. It shared it with
@@ -1970,6 +2031,7 @@ impl GyroflowPluginBaseInstance {
                     params.set_f64(Params::AdditionalYaw,          gf_params.additional_rotation.0)?;
                     params.set_f64(Params::AdditionalPitch,        gf_params.additional_rotation.1)?;
                     params.set_i32(Params::IntegrationMethod,      stab.gyro.read().integration_method as i32)?;
+                    params.set_bool(Params::TranslationStabilization, Self::has_translation(&stab) && stab.optical_translation_settings.read().enabled)?;
                     // Projects without automatic zoom use the supported static mode.
                     params.set_i32(Params::Zooming,                if gf_params.adaptive_zoom_window > 0.0001 { 1 } else { 0 })?;
 
@@ -2042,6 +2104,7 @@ impl GyroflowPluginBaseInstance {
             manager_cache.lock().put(key.to_owned(), stab.clone());
             // Cache it in this instance as well
             self.managers.put(key.to_owned(), stab.clone());
+            let _ = params.set_enabled(Params::TranslationStabilization, Self::has_translation(&stab));
 
             stab
         };
@@ -2473,6 +2536,7 @@ impl GyroflowPluginBaseInstance {
                 //Params::PositionX | Params::PositionY |
                 Params::AdditionalPitch | Params::AdditionalYaw |
                 Params::Rotation | Params::InputRotation | Params::VideoSpeed | Params::Zooming | Params::IntegrationMethod |
+                Params::TranslationStabilization |
                 Params::UseGyroflowsKeyframes | Params::RecalculateKeyframes => {
 
                     params.set_string(Params::Status, params.language().text("Calculating..."))?;
@@ -4145,6 +4209,71 @@ mod tests {
         reopened.import_gyroflow_data(project.as_bytes(), true, None, |_| (), Arc::new(AtomicBool::new(false)), &mut false, true).unwrap();
         reopened.set_size(3840, 2160);
         check(&reopened);
+    }
+
+    /// A project with a translation measured in the app, on an anamorphic lens: the plugin puts the lens's stretch at 1 and
+    /// still applies it, and its checkbox switches it
+    #[test]
+    fn a_projects_translation_applies_and_is_switched_by_the_parameter() {
+        use gyroflow_core::gyro_source::{ FileMetadata, OpticalTranslation, Quat64, TimeQuat, TranslationSample, optical_correction };
+        use gyroflow_core::synchronization::optical_motion::{ context_checksum, measurement_params };
+        let app = StabilizationManager::default();
+        app.init_from_video_data(4000.0, 25.0, 100, (4992, 3328));
+        app.lens.write().load_from_json_value(&serde_json::json!({
+            "calib_dimension": { "w": 7738, "h": 3328 }, "distortion_model": "opencv_fisheye", "input_horizontal_stretch": 1.55,
+            "fisheye_params": { "camera_matrix": [[9700.0, 0.0, 3869.0], [0.0, 9800.0, 1664.0], [0.0, 0.0, 1.0]], "distortion_coeffs": [0.1, 0.02, 0.0, 0.0] }
+        }));
+        let quats: TimeQuat = (0..=400i64).map(|i| (i * 10_000, Quat64::from_euler_angles(0.0, 0.01 * (i as f64 * 0.05).sin(), 0.0))).collect();
+        {
+            let mut gyro = app.gyro.write();
+            gyro.duration_ms = 4000.0;
+            gyro.integration_method = 0;
+            gyro.file_metadata = FileMetadata { quaternions: quats, ..Default::default() }.into();
+        }
+        app.recompute_gyro();
+        app.set_optical_translation_enabled(true);
+        let walk = |t: f64| 0.01 * (t * 15.0).sin();
+        let mut t = OpticalTranslation::new((0..100).map(|i| TranslationSample {
+            timestamp_us: i * 40_000, frame: i as u32, focal_length_over_short_side: 2.9, track_age_s: 10.0, far_beta: 1.0, auto_beta: 1.0, weight: 1.0,
+            layer_motion: [(walk(i as f64 * 0.04) - walk((i - 1) as f64 * 0.04)) as f32, 0.0], ..Default::default()
+        }).collect(), Default::default());
+        t.quats_checksum = optical_correction::checksum(&app.gyro.read().quaternions);
+        t.context_checksum = context_checksum(&measurement_params(&app));
+        app.set_optical_translation(Some(t));
+        app.recompute_blocking();
+        let active = |stab: &StabilizationManager| stab.gyro.read().optical_translation.as_ref().unwrap().is_active();
+        assert!(active(&app));
+
+        let project = app.export_gyroflow_data(gyroflow_core::GyroflowProjectType::WithGyroData, "{}", None).unwrap();
+        let stab = StabilizationManager::default();
+        stab.import_gyroflow_data(project.as_bytes(), true, None, |_| (), Arc::new(AtomicBool::new(false)), &mut false, true).unwrap();
+        let mut params = params();
+        params.i32s.insert(Params::IntegrationMethod, 0);
+        params.set_bool(Params::TranslationStabilization, true).unwrap();
+        let mut inst = GyroflowPluginBaseInstance::default();
+        inst.configure(&mut params, &stab, (0, 0), true).unwrap();
+        assert_eq!(stab.lens.read().input_horizontal_stretch, 1.0);
+        assert!(active(&stab), "measured with the lens's stretch, applied without");
+        let shift = |stab: &StabilizationManager| stab.gyro.read().optical_translation.as_ref().unwrap().max_shift();
+        // Not the same amount: the zoom limit isn't, and so the smoothing it's planned for
+        assert!(shift(&app) > 0.02 && shift(&stab) > 0.02, "{} {}", shift(&app), shift(&stab));
+
+        inst.managers.put("x".into(), Arc::new(stab));
+        params.set_bool(Params::TranslationStabilization, false).unwrap();
+        inst.recompute_for(&params, Params::TranslationStabilization, false);
+        let stab = inst.managers.peek("x").unwrap().clone();
+        stab.recompute_blocking();
+        assert!(!active(&stab));
+        inst.update_loaded_state(&mut params, true);
+        assert!(params.enabled[&Params::TranslationStabilization]);
+        // Really another lens: not this measurement's
+        params.set_bool(Params::TranslationStabilization, true).unwrap();
+        inst.recompute_for(&params, Params::TranslationStabilization, false);
+        stab.recompute_blocking();
+        assert!(active(&stab));
+        stab.lens.write().fisheye_params.camera_matrix[0][0] *= 1.1;
+        stab.recompute_blocking();
+        assert!(!active(&stab));
     }
 
     #[test]
