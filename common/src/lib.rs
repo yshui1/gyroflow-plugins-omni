@@ -11,6 +11,7 @@ mod fsg2;
 mod lensfit;
 mod handoff;
 mod manual_lens;
+pub mod translation_analysis;
 pub use inspector_language::InspectorLanguage;
 
 pub use gyroflow_core::{ StabilizationManager, keyframes::*, stabilization::*, filesystem, gpu::* };
@@ -107,6 +108,10 @@ pub enum Params {
     ManualSqueeze,
     ManualCustomSqueeze,
     ManualSqueezeDirection,
+    TranslationStabilization,
+    AnalyzeTranslation,
+    TranslationData,
+    ManualLensChoice,
 }
 
 /// A legacy or newly loaded OFX instance still needs the clip's readout value.
@@ -522,11 +527,15 @@ impl GyroflowPluginBase {
         }
     }
 
-    pub fn get_param_definitions() -> [ParameterType; 16] {
+    pub fn get_param_definitions() -> [ParameterType; 18] {
         [
             ParameterType::HiddenString { id: "InstanceId" },
             ParameterType::HiddenString { id: "ProjectPath" },
             ParameterType::HiddenString { id: "ProjectData" },
+            // What Analyze measured (`translation_analysis`)
+            ParameterType::HiddenString { id: "TranslationData" },
+            // Who switched the generic profile (`GyroflowPluginBaseInstance::generic_profile_is_automatic`)
+            ParameterType::HiddenString { id: "ManualLensChoice" },
             ParameterType::HiddenString { id: "EmbeddedLensProfile" },
             ParameterType::HiddenString { id: "EmbeddedPreset" },
             ParameterType::HiddenString { id: "SqueezeBorder" },
@@ -541,9 +550,9 @@ impl GyroflowPluginBase {
                 ParameterType::Button  { id: "OpenRecentProject", label: "Last saved project",       hint: "Load most recently saved project in the Gyroflow app" },
             ] },
             ParameterType::Group { id: "ManualLensGroup", label: "Generic profile", opened: false, parameters: vec![
-                ParameterType::Checkbox { id: "ManualLens",           label: "Use generic profile",          hint: "Stabilize with an uncalibrated lens of the focal length below, in place of the clip's lens profile and any profile loaded with Load preset/lens profile. For a lens without a profile, such as one without electronic contacts.", default: false },
-                ParameterType::Slider   { id: "ManualFocalLength",    label: "Lens focal (mm)",              hint: "The lens's focal length in mm. Set from the clip's metadata when it has one, while Use generic profile is off.", min: 1.0, max: 1000.0, default: 50.0 },
-                ParameterType::Slider   { id: "ManualSensorWidth",    label: "Sensor width (mm)",            hint: "The width of the sensor area the clip records, in mm (36 = full frame, about 23.5 = APS-C / Super 35). The clip's own value is used when it reports one (Sony, SIGMA fp CinemaDNG, SIGMA fp II), and set here while Use generic profile is off.", min: 1.0, max: 100.0, default: 36.0 },
+                ParameterType::Checkbox { id: "ManualLens",           label: "Use generic profile",          hint: "Stabilize with an uncalibrated lens of the focal length below, in place of the clip's lens profile and any profile loaded with Load preset/lens profile. For a lens without a profile, such as one without electronic contacts. Switched on by itself for a clip that has no lens profile but records its focal length, and off when you load a lens profile.", default: false },
+                ParameterType::Slider   { id: "ManualFocalLength",    label: "Lens focal (mm)",              hint: "The lens's focal length in mm. Set from the clip's metadata when it has one, unless you switched Use generic profile on yourself.", min: 1.0, max: 1000.0, default: 50.0 },
+                ParameterType::Slider   { id: "ManualSensorWidth",    label: "Sensor width (mm)",            hint: "The width of the sensor area the clip records, in mm (36 = full frame, about 23.5 = APS-C / Super 35). The clip's own value is used when it reports one (Sony, SIGMA fp CinemaDNG, SIGMA fp II), and set here unless you switched Use generic profile on yourself.", min: 1.0, max: 100.0, default: 36.0 },
                 ParameterType::Checkbox { id: "ManualDistortionAuto", label: "Typical distortion for focal", hint: "The barrel distortion typical of the focal length (from Gyroflow's lens database), for RAW. Off: use Corner distortion, 0 for video the camera already corrected.", default: true },
                 ParameterType::Slider   { id: "ManualDistortion",     label: "Corner distortion (%)",        hint: "With Typical distortion off: the frame corner against an ideal lens. Negative = barrel, positive = pincushion, 0 = none.", min: -30.0, max: 10.0, default: 0.0 },
                 ParameterType::Select   { id: "ManualSqueeze",        label: "Anamorphic squeeze",           hint: "The squeeze of an anamorphic lens or adapter, None for a spherical lens. Lens focal is then the focal length of the lens's spherical axis. Sets the input stretch for Resolve's scaling.", options: vec!["None (spherical)", "1.25x", "1.33x", "1.5x", "1.55x", "1.6x", "1.65x", "1.8x", "2x", "Custom"], default: "None (spherical)" },
@@ -566,6 +575,8 @@ impl GyroflowPluginBase {
                 ParameterType::Slider   { id: "VideoSpeed",             label: "Video speed",          hint: "Use this slider to change video speed or keyframe it, instead of built-in speed changes in the editor", min: 0.0001, max: 1000.0, default: 100.0 },
                 ParameterType::Select   { id: "Zooming",                label: "Zooming",              hint: "Static zooming uses one crop for the clip. Dynamic zooming adapts the crop with a 4-second smoothing window.", options: vec!["Static zooming", "Dynamic zooming"], default: "Static zooming" },
                 ParameterType::Select   { id: "IntegrationMethod",      label: "Integration method",   hint: "IMU integration method", options: vec!["None", "Complementary", "VQF", "Simple gyro", "Simple gyro + accel", "Mahony", "Madgwick"], default: "VQF" },
+                ParameterType::Checkbox { id: "TranslationStabilization", label: "Translation stabilization", hint: "Reduce the shake of the camera's position (footsteps, sway, forward and back bobbing). Click Analyze translation first, or load a project it was analyzed in with the Gyroflow Omni app.", default: false },
+                ParameterType::Button   { id: "AnalyzeTranslation",     label: "Analyze translation",  hint: "Measure the shake of the camera's position from the clip, for Translation stabilization. Put this effect first in the node tree: what comes before it changes the picture it measures." },
                 ParameterType::Select   { id: "SqueezeRatio",       label: "Input horizontal stretch",       hint: "Initialized from input_horizontal_stretch in the lens profile. Describes the recorded sensor's horizontal axis before video rotation. Used with vertical stretch for anamorphic framing and the crop guide; does not de-squeeze the image.", options: vec!["1.0x (Default)", "1.25x", "1.3x", "1.33x", "1.5x", "1.6x", "1.7x", "1.8x", "1.85x", "2x", "Custom"], default: "1.0x (Default)" },
                 ParameterType::Slider   { id: "CustomSqueezeRatio", label: "Custom horizontal stretch", hint: "Custom horizontal stretch (1.0x - 2.0x), used when Input horizontal stretch is set to Custom", min: 1.0, max: 2.0, default: 1.3333 },
                 ParameterType::Select   { id: "VerticalSqueezeRatio", label: "Input vertical stretch", hint: "Initialized from input_vertical_stretch in the lens profile. Describes the recorded sensor's vertical axis before video rotation. Used for anamorphic framing and the crop guide; does not de-squeeze the image.", options: vec!["1.0x (Default)", "1.25x", "1.3x", "1.33x", "1.5x", "1.6x", "1.7x", "1.8x", "1.85x", "2x", "Custom"], default: "1.0x (Default)" },
@@ -903,6 +914,10 @@ impl GyroflowPluginBaseInstance {
         let _ = params.set_enabled(Params::RollingShutterReadout, loaded);
         let _ = params.set_enabled(Params::RollingShutterCompensationOnly, loaded);
         let _ = params.set_enabled(Params::DistortionAwareBorder, loaded);
+        // Only for a project that has it measured
+        let translation = loaded && self.managers.iter().next().is_some_and(|(_, stab)| Self::has_translation(stab));
+        let _ = params.set_enabled(Params::TranslationStabilization, translation);
+        let _ = params.set_enabled(Params::AnalyzeTranslation, loaded);
         let _ = params.set_enabled(Params::HorizonLockAmount, loaded);
         let _ = params.set_enabled(Params::HorizonLockRoll, loaded);
         //let _ = params.set_enabled(Params::PositionX, loaded);
@@ -1446,6 +1461,11 @@ impl GyroflowPluginBaseInstance {
                     v.invalidate_blocking_smoothing();
                     v.invalidate_blocking_zooming();
                 }
+                Params::TranslationStabilization => {
+                    Self::apply_translation_param(params, v);
+                    v.invalidate_blocking_smoothing();
+                    v.invalidate_blocking_zooming();
+                },
                 Params::Smoothness | Params::ZoomLimit | Params::HorizonLockAmount | Params::HorizonLockRoll |
                 Params::AdditionalPitch | Params::AdditionalYaw | Params::RecalculateKeyframes => {
                     v.invalidate_blocking_smoothing();
@@ -1464,6 +1484,8 @@ impl GyroflowPluginBaseInstance {
                 },
                 _ => { }
             }
+            // The readout and the orientations are what a translation is measured with: another's doesn't apply
+            if matches!(param, Params::RollingShutterCompensation | Params::RollingShutterReadout | Params::IntegrationMethod) { v.refresh_optical_correction(); }
             v.invalidate_blocking_undistortion();
             match param {
                 Params::VideoSpeed | Params::UseGyroflowsKeyframes | Params::RecalculateKeyframes => {
@@ -1473,6 +1495,19 @@ impl GyroflowPluginBaseInstance {
                 _ => { }
             }
         }
+    }
+
+    /// What de-squeezes the recorded frame (horizontal, vertical), to tell that a lens which doesn't say so is anamorphic: the
+    /// stretch controls, as the user set them, or else the pixel aspect the host gives the clip (`host_par`)
+    fn lens_squeeze(&self, params: &dyn GyroflowPluginParams) -> (f64, f64) {
+        let controls = (GyroflowPluginBase::get_squeeze(params), GyroflowPluginBase::get_vertical_stretch(params));
+        if controls.0 > 1.001 || controls.1 > 1.001 { controls } else { (GyroflowPluginBase::valid_par(self.host_par).max(1.0), 1.0) }
+    }
+
+    /// `stab_key`, and the pixel aspect the lens is squeezed by, which is the host's and not in the parameters
+    fn key(&self, params: &dyn GyroflowPluginParams) -> PluginResult<String> {
+        let key = Self::stab_key(params)?;
+        Ok(if self.host_desqueezes() { format!("{key}:par{:.4}", self.host_par) } else { key })
     }
 
     /// The key of the stabilization the instance renders with, in `managers` and the manager cache: of the project, both input
@@ -1485,6 +1520,61 @@ impl GyroflowPluginBaseInstance {
             None => String::new(),
         };
         Ok(format!("{}{}:{}:{}:{}{manual_lens}", path, params.get_string(Params::InstanceId)?, GyroflowPluginBase::get_squeeze(params), GyroflowPluginBase::get_vertical_stretch(params), Self::uses_calibrated_source(params)))
+    }
+
+    /// Whether the plugin switches the generic profile for the clips it loads (see `switch_generic_profile`): until the user
+    /// switches it or changes its settings ("user"), and again once a lens profile is loaded. On without a word of who did
+    /// it, it's from before there was one, and the user's
+    fn generic_profile_is_automatic(params: &dyn GyroflowPluginParams) -> bool {
+        match params.get_string(Params::ManualLensChoice).unwrap_or_default().as_str() {
+            "auto" => true,
+            "" => !params.get_bool(Params::ManualLens).unwrap_or(false),
+            _ => false,
+        }
+    }
+    /// Switches the generic profile, and keeps who did it
+    fn set_generic_profile(params: &mut dyn GyroflowPluginParams, on: bool, choice: &str) -> PluginResult<()> {
+        if params.get_bool(Params::ManualLens).unwrap_or(false) != on { params.set_bool(Params::ManualLens, on)?; }
+        if params.get_string(Params::ManualLensChoice).unwrap_or_default() != choice { params.set_string(Params::ManualLensChoice, choice)?; }
+        Ok(())
+    }
+    /// Fills the generic profile's focal length and sensor width in from the clip just loaded, unless they're the user's.
+    /// `automatic`: also switches it, on for a clip that has no lens but says its focal length, off for any other
+    fn switch_generic_profile(params: &mut dyn GyroflowPluginParams, stab: &StabilizationManager, automatic: bool) -> PluginResult<()> {
+        if !automatic && params.get_bool(Params::ManualLens).unwrap_or(false) { return Ok(()); }
+        let (focal_mm, sensor_width_mm) = manual_lens::clip_lens_metadata(stab);
+        for (param, value) in [(Params::ManualFocalLength, focal_mm.map(|mm| (mm * 10.0).round() / 10.0)),
+                               (Params::ManualSensorWidth, sensor_width_mm.map(|mm| (mm * 100.0).round() / 100.0))] {
+            if let Some(value) = value && params.get_f64(param).ok() != Some(value) {
+                params.set_f64(param, value)?;
+            }
+        }
+        if automatic {
+            let on = manual_lens::is_default_for(stab, focal_mm, sensor_width_mm);
+            if on {
+                log::info!("No lens profile for the clip, using the generic one: {focal_mm:?} mm, sensor width {sensor_width_mm:?} mm");
+            } else {
+                log::info!("The generic profile stays off: {}", if manual_lens::has_lens(stab) { "the clip has a lens profile, or the camera's own lens data" } else { "the clip doesn't tell its focal length, or not well enough" });
+            }
+            Self::set_generic_profile(params, on, if on { "auto" } else { "" })?;
+        }
+        Ok(())
+    }
+
+    /// Switches the generic profile for the video at `path` before it's loaded to render with, which decides the same again:
+    /// for a host that only shows what's set outside of a render. Projects and CinemaDNG takes are left to the render
+    pub fn preview_generic_profile(params: &mut dyn GyroflowPluginParams, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>, path: &str) -> PluginResult<()> {
+        if path.is_empty() || path.ends_with(".gyroflow") || cdng::is_dng_path(path) || !Self::generic_profile_is_automatic(params) { return Ok(()); }
+        let mut stab = StabilizationManager::default();
+        if let Some((_, v)) = manager_cache.lock().iter().find(|(_, v)| v.lens_profile_db.read().loaded) {
+            stab.lens_profile_db = v.lens_profile_db.clone();
+        }
+        let url = filesystem::path_to_url(path);
+        let mut file = filesystem::open_file(&url, false, false).map_err(gyroflow_core::GyroflowCoreError::from)?;
+        let filesize = file.size;
+        video_metadata::load_video_file(&stab, file.get_file(), filesize, &url)?;
+        Self::apply_embedded_presets(params, &stab, false);
+        Self::switch_generic_profile(params, &stab, true)
     }
 
     /// The generic profile, when switched on: it replaces the lens of the clip, of its project and the profile loaded with
@@ -1560,6 +1650,27 @@ impl GyroflowPluginBaseInstance {
         Ok(serde_json::to_string(&project)?)
     }
 
+    /// The analysis is over: what it measured is in the stabilization and kept in the host's project, or `Err` has why not
+    pub fn translation_analysis_finished(&mut self, params: &mut dyn GyroflowPluginParams, result: Result<String, String>) -> PluginResult<()> {
+        let language = params.language();
+        match result {
+            Ok(data) => {
+                params.set_enabled(Params::TranslationStabilization, true)?;
+                params.set_bool(Params::TranslationStabilization, true)?;
+                params.set_string(Params::Status, language.text("OK"))?;
+                params.set_string(Params::TranslationData, &data)?;
+                let keyframes = params.get_bool(Params::UseGyroflowsKeyframes).unwrap_or_default();
+                self.recompute_for(params, Params::TranslationStabilization, keyframes);
+            }
+            Err(e) if e == "Cancelled" => { }
+            Err(e) => {
+                log::warn!("Translation analysis: {e}");
+                rfd::MessageDialog::new().set_title("Gyroflow (Omni)").set_description(format!("{}: {}", language.text("Analysis failed"), language.text(&e))).show();
+            }
+        }
+        Ok(())
+    }
+
     /// Whether an edit of `param` changes what the instance sets up its stabilization with (see `configure`), which it
     /// may only do to one of its own
     pub fn changes_stabilization(param: Params) -> bool {
@@ -1570,7 +1681,18 @@ impl GyroflowPluginBaseInstance {
             Params::RollingShutterCompensation | Params::RollingShutterReadout |
             Params::UseGyroflowsKeyframes | Params::RecalculateKeyframes |
             Params::OutputWidth | Params::OutputHeight | Params::OutputSizeSwap | Params::OutputSizeToTimeline |
-            Params::ToggleOverview | Params::DontDrawOutside | Params::Interpolation)
+            Params::ToggleOverview | Params::DontDrawOutside | Params::Interpolation |
+            Params::TranslationStabilization | Params::AnalyzeTranslation)
+    }
+
+    /// Whether the loaded project has a measurement for Translation stabilization
+    fn has_translation(stab: &StabilizationManager) -> bool {
+        stab.gyro.read().optical_translation.is_some()
+    }
+    /// Switches it as the parameter has it
+    fn apply_translation_param(params: &dyn GyroflowPluginParams, stab: &StabilizationManager) {
+        // Without a measurement there's nothing to switch, and the project's own setting stays for the app
+        if Self::has_translation(stab) && let Ok(v) = params.get_bool(Params::TranslationStabilization) { stab.set_optical_translation_enabled(v); }
     }
 
     fn zooming_window(params: &dyn GyroflowPluginParams) -> f64 {
@@ -1609,8 +1731,11 @@ impl GyroflowPluginBaseInstance {
         Self::update_rolling_shutter(params, stab);
         // Preserve stored-pixel geometry and the full source framing in anamorphic mode.
         // Use the public core API: upstream has no plugin-specific squeeze_ratio field.
-        stab.set_input_horizontal_stretch(1.0);
-        stab.set_input_vertical_stretch(1.0);
+        // The same rays, so what the app measured from the video still applies.
+        stab.restate_lens(|stab| {
+            stab.set_input_horizontal_stretch(1.0);
+            stab.set_input_vertical_stretch(1.0);
+        });
         self.pixel_focal_ratio = Self::read_pixel_focal_ratio(stab);
         stab.set_adaptive_zoom(Self::zooming_window(params));
         stab.set_fov_overview(params.get_bool(Params::ToggleOverview)?);
@@ -1641,6 +1766,12 @@ impl GyroflowPluginBaseInstance {
                 gyro.apply_transforms();
             }
         }
+
+        // What Analyze measured in this host project, on the clip as it's set up now
+        if let Ok(data) = params.get_string(Params::TranslationData) && translation_analysis::load(stab, &data) {
+            let _ = params.set_enabled(Params::TranslationStabilization, true);
+        }
+        Self::apply_translation_param(params, stab);
 
         if recompute {
             stab.invalidate_smoothing();
@@ -1678,18 +1809,19 @@ impl GyroflowPluginBaseInstance {
         let overview = gf_params.fov_overview == params.get_bool(Params::ToggleOverview).unwrap_or_default();
         let zooming = gf_params.adaptive_zoom_window == Self::zooming_window(params);
         drop(gf_params);
+        let translation = !Self::has_translation(stab) || params.get_bool(Params::TranslationStabilization).map_or(true, |v| stab.optical_translation_settings.read().enabled == v);
         let readout = Self::rolling_shutter_matches(params, stab);
         let integration = params.get_i32(Params::IntegrationMethod).map_or(true, |x| stab.gyro.read().integration_method == x as usize);
         let interpolation = stab.stabilization.read().interpolation as u32 == Self::interpolation(params) as u32;
 
-        keyframes && output_size && overview && zooming && readout && integration && interpolation
+        keyframes && output_size && overview && zooming && translation && readout && integration && interpolation
     }
 
     /// Gives the instance a stabilization of its own, under a new instance id, to change from now on. It shared it with
     /// the instances copied with it (see `ever_changed`), which keep it as it is: the loaded one is forked rather than
     /// loaded again, and the stabilization is computed again on its first render
     pub fn detach(&mut self, params: &mut dyn GyroflowPluginParams, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>) -> PluginResult<()> {
-        let shared = Self::stab_key(params).ok().and_then(|key| self.managers.peek(&key).cloned().or_else(|| manager_cache.lock().peek(&key).cloned()));
+        let shared = self.key(params).ok().and_then(|key| self.managers.peek(&key).cloned().or_else(|| manager_cache.lock().peek(&key).cloned()));
         // First, as it can fail: the instance still shares its stabilization then
         params.set_string(Params::InstanceId, &format!("{}", fastrand::u64(..)))?;
         self.ever_changed = true;
@@ -1699,7 +1831,7 @@ impl GyroflowPluginBaseInstance {
         self.keyframable_params = Arc::new(RwLock::new(keyframable_params));
 
         if let Some(shared) = shared {
-            let key = Self::stab_key(params)?;
+            let key = self.key(params)?;
             log::info!("Forking the shared stabilization for key: {key}");
             let stab = shared.get_cloned();
             if let Some(calibration) = Self::source_calibration(&shared) {
@@ -1740,7 +1872,7 @@ impl GyroflowPluginBaseInstance {
             self.last_out_size = out_size;
         }
 
-        let key = Self::stab_key(params)?;
+        let key = self.key(params)?;
         let needs_readout = matches!(params.get_f64(Params::RollingShutterReadout), Ok(UNSET_ROLLING_SHUTTER_READOUT));
         let cloned = if needs_readout { None } else { manager_cache.lock().get(&key).map(Arc::clone) };
         let stab = if let Some(stab) = cloned {
@@ -1782,6 +1914,8 @@ impl GyroflowPluginBaseInstance {
             log::info!("new stab manager for key: {key}");
             let reload_input_adjustments = self.reload_values_from_project
                 && !(self.keep_adjustments && self.keep_input_adjustments);
+            // Another clip, or the same one loaded anew, not one that comes back with its project
+            let automatic_generic_profile = self.reload_values_from_project && Self::generic_profile_is_automatic(params);
             let mut stab = StabilizationManager::default();
             {
                 // Find first lens profile database with loaded profiles
@@ -1798,7 +1932,9 @@ impl GyroflowPluginBaseInstance {
             if !path.ends_with(".gyroflow") {
                 let url = filesystem::path_to_url(&path);
                 let loaded: PluginResult<_> = if cdng::is_dng_path(&path) {
-                    Self::load_cinemadng(&stab, &path, &Self::manual_lens(params, &path).map(|l| l.fsg2_options()).unwrap_or_default())
+                    // As the frames have it first, when whether it needs the generic profile is still to be seen
+                    let lens = Self::manual_lens(params, &path).filter(|_| !automatic_generic_profile);
+                    Self::load_cinemadng(&stab, &path, &lens.map(|l| l.fsg2_options()).unwrap_or_default())
                 } else {
                     // A file that can't be opened (moved, or on a volume that isn't mounted) is one that can't be loaded
                     filesystem::open_file(&url, false, false).map_err(gyroflow_core::GyroflowCoreError::from).and_then(|mut file| {
@@ -1898,20 +2034,30 @@ impl GyroflowPluginBaseInstance {
             }
 
             // The generic profile's focal length and sensor width follow the clip while it's off, ready to be switched
-            // on; on, they are the user's
-            if !params.get_bool(Params::ManualLens).unwrap_or(false) {
-                let (focal_mm, sensor_width_mm) = manual_lens::clip_lens_metadata(&stab);
-                for (param, value) in [(Params::ManualFocalLength, focal_mm.map(|mm| (mm * 10.0).round() / 10.0)),
-                                       (Params::ManualSensorWidth, sensor_width_mm.map(|mm| (mm * 100.0).round() / 100.0))] {
-                    if let Some(value) = value && params.get_f64(param).ok() != Some(value) {
-                        params.set_f64(param, value)?;
-                    }
-                }
-            }
+            // on, or while it's the plugin that switches it; on by the user, they are the user's
+            Self::switch_generic_profile(params, &stab, automatic_generic_profile)?;
+            // Its settings are in the key, and were another clip's, or none
+            let key = if automatic_generic_profile { self.key(params)? } else { key };
             // Over the lens of the clip, of its project and the profile loaded with "Load preset/lens profile"
-            if let Some(lens) = Self::manual_lens(params, &path) {
+            if let Some(mut lens) = Self::manual_lens(params, &path) {
+                // Switched on by itself, nobody told it the squeeze. The controls are still another clip's when they're
+                // about to be set for this one
+                let automatic = lens.squeeze <= 1.001 && params.get_string(Params::ManualLensChoice).is_ok_and(|x| x == "auto");
+                let squeeze = if !automatic || !manual_lens::records_square_pixels(&stab) { (1.0, 1.0) }
+                    else if reload_input_adjustments { (GyroflowPluginBase::valid_par(self.host_par).max(1.0), 1.0) }
+                    else { self.lens_squeeze(params) };
+                use gyroflow_core::generic_lens::SqueezeDirection;
+                if squeeze.0 > 1.001 {
+                    (lens.squeeze, lens.direction) = (squeeze.0, SqueezeDirection::Horizontal);
+                } else if squeeze.1 > 1.001 {
+                    (lens.squeeze, lens.direction) = (squeeze.1, SqueezeDirection::Vertical);
+                }
                 if let Err(e) = manual_lens::apply(&stab, &lens) {
                     log::error!("Failed to apply the generic profile: {e:?}");
+                } else if automatic {
+                    // The controls stay the user's, as with the camera's lens. The squeeze is in the camera matrix
+                    stab.set_input_horizontal_stretch(1.0);
+                    stab.set_input_vertical_stretch(1.0);
                 }
             }
 
@@ -1970,6 +2116,7 @@ impl GyroflowPluginBaseInstance {
                     params.set_f64(Params::AdditionalYaw,          gf_params.additional_rotation.0)?;
                     params.set_f64(Params::AdditionalPitch,        gf_params.additional_rotation.1)?;
                     params.set_i32(Params::IntegrationMethod,      stab.gyro.read().integration_method as i32)?;
+                    params.set_bool(Params::TranslationStabilization, Self::has_translation(&stab) && stab.optical_translation_settings.read().enabled)?;
                     // Projects without automatic zoom use the supported static mode.
                     params.set_i32(Params::Zooming,                if gf_params.adaptive_zoom_window > 0.0001 { 1 } else { 0 })?;
 
@@ -2032,6 +2179,12 @@ impl GyroflowPluginBaseInstance {
                     params.set_f64(Params::RollingShutterReadout, readout)?;
                 }
             }
+            // Nothing in the clip tells that a lens the camera describes is anamorphic: the stretch the user set does, or the
+            // pixel aspect the host gives the clip
+            let set_by_user = GyroflowPluginBase::get_squeeze(params) > 1.001 || GyroflowPluginBase::get_vertical_stretch(params) > 1.001;
+            if set_by_user || manual_lens::records_square_pixels(&stab) {
+                manual_lens::squeeze_camera_lens(&stab, self.lens_squeeze(params));
+            }
             if !Self::uses_calibrated_source(params) {
                 Self::use_rectangular_border(&stab);
             }
@@ -2042,6 +2195,7 @@ impl GyroflowPluginBaseInstance {
             manager_cache.lock().put(key.to_owned(), stab.clone());
             // Cache it in this instance as well
             self.managers.put(key.to_owned(), stab.clone());
+            let _ = params.set_enabled(Params::TranslationStabilization, Self::has_translation(&stab));
 
             stab
         };
@@ -2155,7 +2309,7 @@ impl GyroflowPluginBaseInstance {
     /// The video the effect stabilizes now: the one loaded for the project path, or else the one it names
     fn current_video(&self, params: &dyn GyroflowPluginParams) -> String {
         let path = params.get_string(Params::ProjectPath).unwrap_or_default();
-        if let Some(stab) = Self::stab_key(params).ok().and_then(|key| self.managers.peek(&key)) {
+        if let Some(stab) = self.key(params).ok().and_then(|key| self.managers.peek(&key)) {
             return stab.input_file.read().url.clone();
         }
         if !path.ends_with(".gyroflow") {
@@ -2174,6 +2328,7 @@ impl GyroflowPluginBaseInstance {
         if let Ok(contents) = std::fs::read_to_string(&d) {
             // Over a project, they apply over the projects loaded after it too, not only over the videos
             let over_project = params.get_string(Params::ProjectPath)?.ends_with(".gyroflow");
+            let has_lens = d.to_ascii_lowercase().ends_with(".json") || Self::preset_has_lens(&contents);
             let mark = |x: String| if over_project { GyroflowPluginBase::mark_loaded_over_project(&x) } else { x };
             if d.to_ascii_lowercase().ends_with(".json") {
                 // Set here, in the host's parameter change, so the Inspector shows it: set from a render, Resolve
@@ -2198,6 +2353,8 @@ impl GyroflowPluginBaseInstance {
             } else {
                 params.set_string(Params::EmbeddedPreset, &mark(contents))?;
             }
+            // The lens picked is the one to use, over the generic profile
+            if has_lens { Self::set_generic_profile(params, false, "")?; }
             if params.get_f64(Params::RollingShutterReadout).is_ok() {
                 params.set_f64(Params::RollingShutterReadout, UNSET_ROLLING_SHUTTER_READOUT)?;
                 params.set_string(Params::InstanceId, &format!("{}", fastrand::u64(..)))?;
@@ -2209,6 +2366,12 @@ impl GyroflowPluginBaseInstance {
         }
         self.clear_stab(&manager_cache);
         Ok(())
+    }
+
+    /// Whether a preset or a project brings a calibrated lens
+    fn preset_has_lens(preset: &str) -> bool {
+        let json = serde_json::from_str::<serde_json::Value>(preset).unwrap_or_default();
+        json["calibration_data"]["fisheye_params"]["distortion_coeffs"].as_array().is_some_and(|x| !x.is_empty())
     }
 
     /// The input stretch (horizontal, vertical) of a lens profile's JSON, `None` when it isn't one
@@ -2387,6 +2550,13 @@ impl GyroflowPluginBaseInstance {
         if param == Params::ManualSqueeze {
             let _ = params.set_enabled(Params::ManualCustomSqueeze, params.get_i32(Params::ManualSqueeze).unwrap_or(0) as usize == manual_lens::SQUEEZE_OPTIONS.len());
         }
+        // Switched by the user, or its settings changed while on: theirs from now on
+        if user_edited && (param == Params::ManualLens
+            || (matches!(param, Params::ManualFocalLength | Params::ManualSensorWidth | Params::ManualDistortionAuto | Params::ManualDistortion
+                                | Params::ManualSqueeze | Params::ManualCustomSqueeze | Params::ManualSqueezeDirection)
+                && params.get_bool(Params::ManualLens).unwrap_or(false))) {
+            params.set_string(Params::ManualLensChoice, "user")?;
+        }
         // The generic profile's squeeze goes to the stretch controls, as a loaded profile's does (see `lens_stretch_for`):
         // switched on, or its squeeze changed while on. Switched off, the loaded profile's stretch, when there is one
         if user_edited && matches!(param, Params::ManualLens | Params::ManualSqueeze | Params::ManualCustomSqueeze | Params::ManualSqueezeDirection) {
@@ -2473,6 +2643,7 @@ impl GyroflowPluginBaseInstance {
                 //Params::PositionX | Params::PositionY |
                 Params::AdditionalPitch | Params::AdditionalYaw |
                 Params::Rotation | Params::InputRotation | Params::VideoSpeed | Params::Zooming | Params::IntegrationMethod |
+                Params::TranslationStabilization |
                 Params::UseGyroflowsKeyframes | Params::RecalculateKeyframes => {
 
                     params.set_string(Params::Status, params.language().text("Calculating..."))?;
@@ -3725,6 +3896,228 @@ mod tests {
         }
     }
 
+    /// The generic profile switches on for a clip without a lens that says its focal length, off as a lens is loaded, and
+    /// stays as the user left it
+    #[test]
+    fn generic_profile_switches_itself() {
+        let dir = std::env::temp_dir().join(format!("gyroflow-generic-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = |name: &str, sidecar: Option<serde_json::Value>| {
+            let path = dir.join(name);
+            std::fs::write(&path, include_bytes!("../tests/fixtures/video-timing.mp4")).unwrap();
+            if let Some(x) = sidecar { std::fs::write(path.with_extension("JSON"), x.to_string()).unwrap(); }
+            path.display().to_string()
+        };
+        let sidecar = |mm: f64, fx: f64| serde_json::json!({ "focal_length": mm, "calib_dimension": { "w": 3600, "h": 2400 }, "fisheye_params": { "camera_matrix": [[fx, 0.0, 1800.0], [0.0, fx, 1200.0], [0.0, 0.0, 1.0]] } });
+        let (a, b) = (clip("a.MOV", Some(sidecar(85.0, 8500.0))), clip("b.MOV", Some(sidecar(35.0, 5000.0))));
+        let (no_focal, phone) = (clip("c.MOV", None), clip("d.MOV", Some(serde_json::json!({ "focal_length": 6.9 }))));
+        let (lens, preset, empty_preset) = (dir.join("lens.json"), dir.join("preset.gyroflow"), dir.join("empty.gyroflow"));
+        let profile = include_str!("../tests/fixtures/sony_aivascope_1_5x.json");
+        std::fs::write(&lens, profile).unwrap();
+        std::fs::write(&preset, serde_json::json!({ "version": 4, "calibration_data": serde_json::from_str::<serde_json::Value>(profile).unwrap() }).to_string()).unwrap();
+        std::fs::write(&empty_preset, serde_json::json!({ "version": 4, "stabilization": { "fov": 1.1 } }).to_string()).unwrap();
+
+        let size = (16, 16);
+        let on = |p: &TestParams| (p.get_bool(Params::ManualLens).unwrap(), p.get_string(Params::ManualLensChoice).unwrap());
+        let is_generic = |stab: &StabilizationManager| stab.lens.read().lens_model.starts_with("Generic profile");
+        let new = |path: &str| {
+            let mut p = params();
+            p.set_string(Params::ProjectPath, path).unwrap();
+            p.set_f64(Params::VideoSpeed, 100.0).unwrap();
+            p.set_f64(Params::ManualFocalLength, 50.0).unwrap();
+            p.set_f64(Params::ManualSensorWidth, 36.0).unwrap();
+            p
+        };
+
+        // On, with the clip's focal length and sensor width, and rendered from the same stabilization the next time
+        let c = cache();
+        let (mut p, mut inst) = (new(&a), GyroflowPluginBaseInstance::default());
+        let stab = inst.stab_manager(&mut p, &c, size, false).unwrap();
+        assert_eq!(on(&p), (true, "auto".into()));
+        assert_eq!((p.get_f64(Params::ManualFocalLength).unwrap(), p.get_f64(Params::ManualSensorWidth).unwrap()), (85.0, 36.0));
+        assert!(is_generic(&stab) && is_generic(&inst.stab_manager(&mut p, &c, size, false).unwrap()));
+        assert!(inst.managers.contains(&GyroflowPluginBaseInstance::stab_key(&p).unwrap()));
+
+        // The same decided before the render, for the Inspector to show it
+        for (path, expected) in [(&a, (true, "auto", 85.0)), (&no_focal, (false, "", 50.0))] {
+            let mut p = new("");
+            GyroflowPluginBaseInstance::preview_generic_profile(&mut p, &c, path).unwrap();
+            let decided = |p: &TestParams| (on(p), p.get_f64(Params::ManualFocalLength).unwrap());
+            assert_eq!(decided(&p), ((expected.0, expected.1.into()), expected.2), "{path}");
+            p.set_string(Params::ProjectPath, path).unwrap();
+            let stab = GyroflowPluginBaseInstance::default().stab_manager(&mut p, &c, size, false).unwrap();
+            assert_eq!((decided(&p), is_generic(&stab)), (((expected.0, expected.1.into()), expected.2), expected.0), "{path}");
+        }
+
+        // On another clip with the effect's values: that clip's focal length, and off where there's none to go by
+        for (path, expected) in [(&b, (true, "auto", 35.0)), (&no_focal, (false, "", 35.0)), (&a, (true, "auto", 85.0)), (&phone, (false, "", 6.9))] {
+            p.set_string(Params::ProjectPath, path).unwrap();
+            (inst.reload_values_from_project, inst.keep_adjustments) = (true, true);
+            let stab = inst.stab_manager(&mut p, &c, size, false).unwrap();
+            assert_eq!((on(&p), p.get_f64(Params::ManualFocalLength).unwrap()), ((expected.0, expected.1.into()), expected.2), "{path}");
+            assert_eq!(is_generic(&stab), expected.0, "{path}");
+        }
+
+        // A lens profile, or a preset with one, switches it off, whoever switched it on. One without a lens doesn't
+        for (file, stays) in [(&lens, false), (&preset, false), (&empty_preset, true)] {
+            for by_user in [false, true] {
+                let (mut p, mut inst) = (new(&a), GyroflowPluginBaseInstance::default());
+                inst.stab_manager(&mut p, &c, size, false).unwrap();
+                if by_user { inst.param_changed(&mut p, &c, Params::ManualLens, true).unwrap(); }
+                inst.load_lens_or_preset(&mut p, &c, &file.display().to_string()).unwrap();
+                let stab = inst.stab_manager(&mut p, &c, size, false).unwrap();
+                assert_eq!((on(&p).0, is_generic(&stab)), (stays, stays), "{file:?}, by the user: {by_user}");
+                if !stays { assert!(!stab.lens.read().fisheye_params.distortion_coeffs.is_empty(), "{file:?}"); }
+            }
+        }
+
+        // Switched off by the user, it stays off as the clip is loaded again
+        let (mut p, mut inst) = (new(&a), GyroflowPluginBaseInstance::default());
+        inst.stab_manager(&mut p, &c, size, false).unwrap();
+        p.set_bool(Params::ManualLens, false).unwrap();
+        inst.param_changed(&mut p, &c, Params::ManualLens, true).unwrap();
+        inst.param_changed(&mut p, &c, Params::ReloadProject, true).unwrap();
+        assert!(!is_generic(&inst.stab_manager(&mut p, &c, size, false).unwrap()));
+        assert_eq!(on(&p), (false, "user".into()));
+        // So does a focal length the user set while on
+        let (mut p, mut inst) = (new(&a), GyroflowPluginBaseInstance::default());
+        inst.stab_manager(&mut p, &c, size, false).unwrap();
+        p.set_f64(Params::ManualFocalLength, 90.0).unwrap();
+        inst.param_changed(&mut p, &c, Params::ManualFocalLength, true).unwrap();
+        inst.param_changed(&mut p, &c, Params::ReloadProject, true).unwrap();
+        inst.stab_manager(&mut p, &c, size, false).unwrap();
+        assert_eq!((on(&p), p.get_f64(Params::ManualFocalLength).unwrap()), ((true, "user".into()), 90.0));
+
+        // An effect that comes back with its project is as it was saved, also from before this
+        for saved in [false, true] {
+            let (mut p, mut inst) = (new(&a), GyroflowPluginBaseInstance { reload_values_from_project: false, ..Default::default() });
+            p.set_bool(Params::ManualLens, saved).unwrap();
+            assert_eq!(is_generic(&inst.stab_manager(&mut p, &c, size, false).unwrap()), saved);
+            assert_eq!(on(&p), (saved, String::new()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The lens a clip's own metadata makes: the camera's distortion data is a lens, a focal length alone isn't
+    #[test]
+    fn generic_profile_is_for_clips_without_a_lens() {
+        use gyroflow_core::gyro_source::{ FileMetadata, LensParams };
+        let with = |frames: Vec<LensParams>| {
+            let stab = StabilizationManager::default();
+            stab.params.write().size = (3840, 2160);
+            stab.gyro.write().file_metadata = FileMetadata { lens_params: frames.into_iter().enumerate().map(|(i, x)| (i as i64 * 40_000, x)).collect(), ..Default::default() }.into();
+            let (focal, sensor) = manual_lens::clip_lens_metadata(&stab);
+            (manual_lens::is_default_for(&stab, focal, sensor), stab)
+        };
+        let mm = |f: f32| LensParams { focal_length: Some(f), ..Default::default() };
+        let px = |f: f32| LensParams { focal_length: Some(f), pixel_focal_length: Some((f * 100.0, f * 100.0)), ..Default::default() };
+        assert!(!with(vec![]).0);
+        assert!(with(vec![mm(35.0), mm(35.0)]).0);
+        assert!(with(vec![px(35.0), px(35.0)]).0);
+        assert!(with(vec![mm(24.0), mm(35.0)]).0, "the core scales the profile with the zoom");
+        assert!(!with(vec![px(24.0), px(35.0)]).0, "the core follows the zoom without one");
+        assert!(!with(vec![LensParams { distortion_coefficients: vec![0.1; 4], ..px(35.0) }]).0, "the camera's own distortion");
+        let (_, stab) = with(vec![mm(35.0)]);
+        stab.load_lens_profile(include_str!("../tests/fixtures/sony_aivascope_1_5x.json")).unwrap();
+        assert!(!manual_lens::is_default_for(&stab, Some(35.0), None), "a matched profile");
+    }
+
+    /// The camera's lens data (spherical, fx = fy) with the input stretch set: the focal length across the squeeze is that
+    /// many times shorter, in the recorded pixels. Not a profile's, which has it in its own matrix
+    #[test]
+    fn input_stretch_makes_the_cameras_lens_anamorphic() {
+        use gyroflow_core::gyro_source::{ FileMetadata, LensParams };
+        let stab = |pixel_focal: bool| {
+            let stab = StabilizationManager::default();
+            stab.init_from_video_data(1000.0, 25.0, 25, (4992, 3328));
+            // FX5 with a Blazar Talon 50 mm 1.55x
+            let frame = LensParams {
+                focal_length: Some(50.0), pixel_pitch: Some((7200, 7200)), capture_area_size: Some((4992.0, 3328.0)),
+                pixel_focal_length: pixel_focal.then_some((6945.6, 6945.6)), principal_point: Some((2496.4, 1664.3)), ..Default::default()
+            };
+            stab.gyro.write().file_metadata = FileMetadata { lens_params: (0..25).map(|i| (i * 40_000, frame.clone())).collect(), ..Default::default() }.into();
+            stab.lens.write().load_from_json_value(&serde_json::json!({ "calib_dimension": { "w": 4992, "h": 3328 }, "distortion_model": "sony",
+                "fisheye_params": { "camera_matrix": [[6945.6, 0.0, 2496.0], [0.0, 6945.6, 1664.0], [0.0, 0.0, 1.0]], "distortion_coeffs": [] } })).unwrap();
+            stab
+        };
+        let focal = |stab: &StabilizationManager| { let (k, ..) = FrameTransform::get_lens_data_at_timestamp(&ComputeParams::from_manager(stab), 400.0, false); (k[(0, 0)], k[(1, 1)], k[(0, 2)]) };
+        for pixel_focal in [true, false] {
+            let f = focal(&stab(pixel_focal)).0;
+            assert!((f - 6945.0).abs() < 2.0, "{f}");
+            for stretch in [(1.55, 1.0), (1.0, 1.5), (1.0, 1.0), (f64::NAN, 0.0)] {
+                let stab = stab(pixel_focal);
+                let (h, v) = (if stretch.0 > 1.0 { stretch.0 } else { 1.0 }, if stretch.1 > 1.0 { stretch.1 } else { 1.0 });
+                assert_eq!(manual_lens::squeeze_camera_lens(&stab, stretch), h > 1.0 || v > 1.0);
+                let got = focal(&stab);
+                assert!((got.0 - f / h).abs() < 0.01 && (got.1 - f / v).abs() < 0.01 && (got.2 - 2496.4).abs() < 0.1, "{stretch:?}: {got:?}");
+                assert!((GyroflowPluginBaseInstance::read_pixel_focal_ratio(&stab) - v / h).abs() < 1e-5);
+            }
+        }
+        let stab = stab(true);
+        stab.load_lens_profile(include_str!("../tests/fixtures/sony_aivascope_1_5x.json")).unwrap();
+        let before = focal(&stab);
+        assert!(!manual_lens::squeeze_camera_lens(&stab, (1.5, 1.0)));
+        assert_eq!(focal(&stab), before);
+    }
+
+    /// The pixel aspect Resolve gives the clip squeezes a lens that says nothing of one, the generic profile as it switches
+    /// itself on here, unless the stretch is set by hand
+    #[test]
+    fn the_hosts_pixel_aspect_squeezes_the_lens() {
+        let dir = std::env::temp_dir().join(format!("gyroflow-par-{}", fastrand::u64(..)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.MOV");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/video-timing.mp4")).unwrap();
+        std::fs::write(path.with_extension("JSON"), serde_json::json!({ "focal_length": 50.0, "calib_dimension": { "w": 3600, "h": 2400 }, "fisheye_params": { "camera_matrix": [[5000.0, 0.0, 1800.0], [0.0, 5000.0, 1200.0], [0.0, 0.0, 1.0]] } }).to_string()).unwrap();
+        let cache = cache();
+        let mut params = params();
+        params.set_string(Params::ProjectPath, &path.display().to_string()).unwrap();
+        params.set_f64(Params::VideoSpeed, 100.0).unwrap();
+        let mut inst = GyroflowPluginBaseInstance::default();
+        let mut ratio = |params: &mut TestParams, par: f64| {
+            inst.set_host_par(params, &cache, par);
+            let stab = inst.stab_manager(params, &cache, (16, 16), false).unwrap();
+            assert!(stab.lens.read().lens_model.starts_with("Generic"), "{}", stab.lens.read().lens_model);
+            1.0 / inst.pixel_focal_ratio
+        };
+        // As the aspect becomes known after the first render, and changes
+        for par in [1.0, 1.56, 2.0, 1.0] {
+            let got = ratio(&mut params, par);
+            assert!((got - par).abs() < 1e-3, "{par}: {got}");
+            assert_eq!((GyroflowPluginBase::get_squeeze(&params), GyroflowPluginBase::get_vertical_stretch(&params)), (1.0, 1.0), "the controls stay");
+        }
+        // The user's stretch over it, also the vertical one
+        GyroflowPluginBase::set_input_horizontal_stretch(&mut params, 1.5).unwrap();
+        assert!((ratio(&mut params, 1.56) - 1.5).abs() < 1e-3);
+        GyroflowPluginBase::set_input_horizontal_stretch(&mut params, 1.0).unwrap();
+        GyroflowPluginBase::set_input_vertical_stretch(&mut params, 1.5).unwrap();
+        assert!((ratio(&mut params, 1.56) - 1.0 / 1.5).abs() < 1e-3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// GYROFLOW_BUILTIN_LENS_CLIP=<a Sony clip with the lens's distortion data>, GYROFLOW_BUILTIN_LENS_PAR=<the pixel aspect
+    /// the host gives it>, GYROFLOW_NO_LENS_PROFILES=1 to match none of the profiles installed and of the library
+    #[test]
+    #[ignore = "requires a Sony clip with lens distortion metadata"]
+    fn generic_profile_stays_off_over_the_cameras_lens_data() {
+        let mut params = params();
+        params.set_string(Params::ProjectPath, &std::env::var("GYROFLOW_BUILTIN_LENS_CLIP").unwrap()).unwrap();
+        params.set_f64(Params::VideoSpeed, 100.0).unwrap();
+        let par = std::env::var("GYROFLOW_BUILTIN_LENS_PAR").ok().and_then(|x| x.parse().ok()).unwrap_or(1.0);
+        let mut inst = GyroflowPluginBaseInstance { host_par: par, ..Default::default() };
+        let cache = cache();
+        if std::env::var("GYROFLOW_NO_LENS_PROFILES").is_ok() {
+            // The database of a stabilization in the cache is the one used
+            let other = StabilizationManager::default();
+            other.lens_profile_db.write().loaded = true;
+            cache.lock().put("other".into(), Arc::new(other));
+        }
+        let stab = inst.stab_manager(&mut params, &cache, (3840, 2160), false).unwrap();
+        println!("squeeze {:.3}, model {:?}: {}; focal {} mm, sensor width {} mm", 1.0 / inst.pixel_focal_ratio, stab.lens.read().distortion_model, stab.lens.read().get_display_name(), params.get_f64(Params::ManualFocalLength).unwrap(), params.get_f64(Params::ManualSensorWidth).unwrap());
+        assert!(!params.get_bool(Params::ManualLens).unwrap());
+        assert!(!stab.lens.read().lens_model.starts_with("Generic profile"));
+    }
+
     /// GYROFLOW_GENERIC_SONY_CLIP=<a Sony clip>, GYROFLOW_GENERIC_SONY_PROFILE=<a calibrated profile of its lens>
     #[test]
     #[ignore = "requires a Sony clip and a calibrated profile of its lens"]
@@ -4145,6 +4538,71 @@ mod tests {
         reopened.import_gyroflow_data(project.as_bytes(), true, None, |_| (), Arc::new(AtomicBool::new(false)), &mut false, true).unwrap();
         reopened.set_size(3840, 2160);
         check(&reopened);
+    }
+
+    /// A project with a translation measured in the app, on an anamorphic lens: the plugin puts the lens's stretch at 1 and
+    /// still applies it, and its checkbox switches it
+    #[test]
+    fn a_projects_translation_applies_and_is_switched_by_the_parameter() {
+        use gyroflow_core::gyro_source::{ FileMetadata, OpticalTranslation, Quat64, TimeQuat, TranslationSample, optical_correction };
+        use gyroflow_core::synchronization::optical_motion::{ context_checksum, measurement_params };
+        let app = StabilizationManager::default();
+        app.init_from_video_data(4000.0, 25.0, 100, (4992, 3328));
+        app.lens.write().load_from_json_value(&serde_json::json!({
+            "calib_dimension": { "w": 7738, "h": 3328 }, "distortion_model": "opencv_fisheye", "input_horizontal_stretch": 1.55,
+            "fisheye_params": { "camera_matrix": [[9700.0, 0.0, 3869.0], [0.0, 9800.0, 1664.0], [0.0, 0.0, 1.0]], "distortion_coeffs": [0.1, 0.02, 0.0, 0.0] }
+        }));
+        let quats: TimeQuat = (0..=400i64).map(|i| (i * 10_000, Quat64::from_euler_angles(0.0, 0.01 * (i as f64 * 0.05).sin(), 0.0))).collect();
+        {
+            let mut gyro = app.gyro.write();
+            gyro.duration_ms = 4000.0;
+            gyro.integration_method = 0;
+            gyro.file_metadata = FileMetadata { quaternions: quats, ..Default::default() }.into();
+        }
+        app.recompute_gyro();
+        app.set_optical_translation_enabled(true);
+        let walk = |t: f64| 0.01 * (t * 15.0).sin();
+        let mut t = OpticalTranslation::new((0..100).map(|i| TranslationSample {
+            timestamp_us: i * 40_000, frame: i as u32, focal_length_over_short_side: 2.9, track_age_s: 10.0, far_beta: 1.0, auto_beta: 1.0, weight: 1.0,
+            layer_motion: [(walk(i as f64 * 0.04) - walk((i - 1) as f64 * 0.04)) as f32, 0.0], ..Default::default()
+        }).collect(), Default::default());
+        t.quats_checksum = optical_correction::checksum(&app.gyro.read().quaternions);
+        t.context_checksum = context_checksum(&measurement_params(&app));
+        app.set_optical_translation(Some(t));
+        app.recompute_blocking();
+        let active = |stab: &StabilizationManager| stab.gyro.read().optical_translation.as_ref().unwrap().is_active();
+        assert!(active(&app));
+
+        let project = app.export_gyroflow_data(gyroflow_core::GyroflowProjectType::WithGyroData, "{}", None).unwrap();
+        let stab = StabilizationManager::default();
+        stab.import_gyroflow_data(project.as_bytes(), true, None, |_| (), Arc::new(AtomicBool::new(false)), &mut false, true).unwrap();
+        let mut params = params();
+        params.i32s.insert(Params::IntegrationMethod, 0);
+        params.set_bool(Params::TranslationStabilization, true).unwrap();
+        let mut inst = GyroflowPluginBaseInstance::default();
+        inst.configure(&mut params, &stab, (0, 0), true).unwrap();
+        assert_eq!(stab.lens.read().input_horizontal_stretch, 1.0);
+        assert!(active(&stab), "measured with the lens's stretch, applied without");
+        let shift = |stab: &StabilizationManager| stab.gyro.read().optical_translation.as_ref().unwrap().max_shift();
+        // Not the same amount: the zoom limit isn't, and so the smoothing it's planned for
+        assert!(shift(&app) > 0.02 && shift(&stab) > 0.02, "{} {}", shift(&app), shift(&stab));
+
+        inst.managers.put("x".into(), Arc::new(stab));
+        params.set_bool(Params::TranslationStabilization, false).unwrap();
+        inst.recompute_for(&params, Params::TranslationStabilization, false);
+        let stab = inst.managers.peek("x").unwrap().clone();
+        stab.recompute_blocking();
+        assert!(!active(&stab));
+        inst.update_loaded_state(&mut params, true);
+        assert!(params.enabled[&Params::TranslationStabilization]);
+        // Really another lens: not this measurement's
+        params.set_bool(Params::TranslationStabilization, true).unwrap();
+        inst.recompute_for(&params, Params::TranslationStabilization, false);
+        stab.recompute_blocking();
+        assert!(active(&stab));
+        stab.lens.write().fisheye_params.camera_matrix[0][0] *= 1.1;
+        stab.recompute_blocking();
+        assert!(!active(&stab));
     }
 
     #[test]

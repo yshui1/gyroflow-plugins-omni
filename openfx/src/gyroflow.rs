@@ -13,6 +13,23 @@ const PLUGIN_LABEL: &str = concat!("Gyroflow (Omni) ", env!("CARGO_PKG_VERSION")
 const SOURCE_MEDIA_PATH: &str = "SourceMediaPath";
 const WEBSITE_PARAM: &str = "OpenWebsite";
 const WEBSITE_DOMAIN: &str = "www.omnicinecontrol.com";
+/// At the top, hidden but when there's an update (see `updates`): (name, label, hint)
+const UPDATE_NOTICE: (&str, &str, &str) = ("UpdateNotice", "Update available", "A newer version has been released. Open Gyroflow to install it, then restart DaVinci Resolve if the plugin was updated.");
+const UPDATE_BUTTON: (&str, &str, &str) = ("UpdateInGyroflow", "Open Gyroflow to update", "Open the Gyroflow app, where the app and the plugins are updated");
+
+/// Shows the update notice on an instance, or hides it. `shown` is the one it has, `None` before it was told
+fn show_update_notice(param_set: &ParamSetHandle, language: InspectorLanguage, shown: &mut Option<Option<String>>) {
+    let notice = crate::updates::available().notice(language);
+    if shown.as_ref() == Some(&notice) { return; }
+    // Before it's set: the host may report the change from within
+    *shown = Some(notice.clone());
+    if let Some(notice) = &notice && let Ok(param) = param_set.parameter::<String>(UPDATE_NOTICE.0) && param.get_value().ok().as_ref() != Some(notice) {
+        let _ = param.set_value(notice.clone());
+    }
+    for (id, ..) in [UPDATE_NOTICE, UPDATE_BUTTON] {
+        if let Ok(mut param) = param_set.parameter::<String>(id) { let _ = param.set_secret(notice.is_none()); }
+    }
+}
 
 fn open_website() {
     use std::process::Command;
@@ -133,7 +150,7 @@ fn relabel_params(param_set: &ParamSetHandle, lang: InspectorLanguage) {
     relabel(param_set, id, label, hint, &RESOLVE_SCALING_OPTIONS, lang);
     let (id, label, hint) = HOST_DESQUEEZE;
     relabel(param_set, id, label, hint, &HOST_DESQUEEZE_OPTIONS, lang);
-    for (id, label, hint) in [DISTORTION_AWARE_BORDER, ROLLING_SHUTTER_GROUP, ROLLING_SHUTTER_READOUT].into_iter()
+    for (id, label, hint) in [UPDATE_NOTICE, UPDATE_BUTTON, DISTORTION_AWARE_BORDER, ROLLING_SHUTTER_GROUP, ROLLING_SHUTTER_READOUT].into_iter()
         .chain(ROLLING_SHUTTER_TOGGLES).chain(LENS_INFO_PARAMS) {
         relabel(param_set, id, label, hint, &[], lang);
     }
@@ -154,6 +171,9 @@ define_params!(ParamHandler {
         OutputSizeSwap      => output_swap:      ParamHandle<String>,
         OutputSizeToTimeline=> output_size_fit:  ParamHandle<String>,
         LoadedProject       => loaded_project:   ParamHandle<String>,
+        TranslationData     => translation_data: ParamHandle<String>,
+        AnalyzeTranslation  => analyze_translation: ParamHandle<String>,
+        ManualLensChoice    => manual_lens_choice: ParamHandle<String>,
         LoadedPreset        => loaded_preset:    ParamHandle<String>,
         LoadedLens          => loaded_lens:      ParamHandle<String>,
         LensCamera          => lens_camera:     ParamHandle<String>,
@@ -172,6 +192,7 @@ define_params!(ParamHandler {
         DistortionAwareBorder => distortion_aware_border: ParamHandle<bool>,
         ManualLens            => manual_lens:             ParamHandle<bool>,
         ManualDistortionAuto  => manual_distortion_auto:  ParamHandle<bool>,
+        TranslationStabilization => translation_stabilization: ParamHandle<bool>,
     ],
     f64s: [
         InputRotation         => input_rotation:           ParamHandle<Double>,
@@ -257,6 +278,8 @@ struct InstanceData {
 
     current_file_info_pending: Arc<AtomicBool>,
     current_file_info: Arc<Mutex<Option<CurrentFileInfo>>>,
+    /// See `show_update_notice`
+    update_notice: Option<Option<String>>,
 }
 
 fn uncropped_source_renderer(cache: &mut Option<StabilizationManager>, size: (usize, usize)) -> &StabilizationManager {
@@ -524,6 +547,68 @@ impl InstanceData {
             self.source_media_path.set_value(source_path.to_owned())?;
         }
         Ok(())
+    }
+
+    /// Switches the generic profile for the clip the next render loads (see `preview_generic_profile`), already as the effect
+    /// is added or the clip picked: what a render sets, Resolve applies without showing it in the Inspector
+    fn show_generic_profile(&mut self, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>) {
+        let path = match &self.file_path {
+            // A clip the effect isn't on yet. Back with its project, or with one beside the clip, there's nothing to decide
+            Some(path) => {
+                let saved = self.source_media_path.get_value().unwrap_or_default();
+                let project = self.params.project_path.get_value().unwrap_or_default();
+                if !project.is_empty() && (saved.is_empty() || GyroflowPluginBase::same_file(&saved, path)) { return; }
+                GyroflowPluginBase::get_project_path(path).unwrap_or_else(|| path.clone())
+            }
+            None if self.plugin.reload_values_from_project => self.params.project_path.get_value().unwrap_or_default(),
+            None => return,
+        };
+        if let Err(e) = GyroflowPluginBaseInstance::preview_generic_profile(&mut self.params, manager_cache, &path) {
+            log::warn!("Couldn't tell whether {path} needs the generic profile: {e:?}");
+        }
+    }
+
+    /// Measures the translation of the whole clip from the frames the host hands one after the other, while it shows the
+    /// progress (see `translation_analysis`)
+    fn analyze_translation(&mut self) -> std::result::Result<String, String> {
+        use translation_analysis::*;
+        let host = |e: Error| format!("{e:?}");
+        let stab = self.plugin.managers.iter().next().map(|(_, x)| x.clone()).ok_or("No clip is loaded")?;
+        let (video, fps, count) = { let p = stab.params.read(); (p.size, p.fps, p.frame_count) };
+        let range = self.source_clip.get_frame_range().map_err(host)?;
+        let host_fps = self.source_clip.get_frame_rate().unwrap_or(fps);
+        log::info!("Translation analysis: {count} frames at {fps}, the host has {} to {} at {host_fps}", range.min, range.max);
+        let times = HostTimes::new((range.min, range.max), host_fps, count, fps)?;
+        let mut analysis = TranslationAnalysis::start(stab, 0..count)?;
+        let language = self.params.language();
+        let progress = crate::host_progress::Progress::start(language.text("Analyzing translation..."), language.text("Cancel"));
+        while let Some(frame) = analysis.next_frame() {
+            let time = times.of(frame);
+            let image = match self.source_clip.get_image(time) {
+                Ok(x) => x,
+                Err(e) => { log::warn!("The host has no frame {frame}: {e:?}"); analysis.end_here(); break; }
+            };
+            let bounds = image.get_bounds().map_err(host)?;
+            let (w, h) = ((bounds.x2 - bounds.x1) as usize, (bounds.y2 - bounds.y1) as usize);
+            let depth = match image.get_pixel_depth().map_err(host)? {
+                BitDepth::Byte => PixelDepth::Byte,
+                BitDepth::Short => PixelDepth::Short,
+                BitDepth::Half => PixelDepth::Half,
+                _ => PixelDepth::Float,
+            };
+            // Outside a render the host hands the frames in its own memory, not the GPU's
+            let stride = image.get_row_bytes().map_err(host)?;
+            let data = image.get_data().map_err(host)? as *const u8;
+            if data.is_null() || stride <= 0 || w == 0 || h == 0 { return Err(format!("No picture at {time}")); }
+            let pixels = unsafe { std::slice::from_raw_parts(data, stride as usize * h) };
+            let rotation = self.params.get_f64_at_time(Params::InputRotation, TimeType::Frame(time)).unwrap_or_default();
+            let g = GyroflowPluginBase::render_geometry_placed(video, rotation, (w, h), (w, h), self.is_fusion_page, true, true, self.plugin.host_scaling, self.plugin.host_par);
+            analysis.feed(&HostFrame { pixels, size: (w, h, stride as usize), depth, rect: g.src_rect, rotation: g.kernel_rotation })?;
+            // Measuring what was tracked takes about a quarter as long as reading the frames
+            progress.update(analysis.progress() * 0.8);
+            if progress.cancelled() { return Err("Cancelled".into()); }
+        }
+        analysis.finish(|| progress.cancelled())
     }
 
     fn check_pending_file_info(&mut self, manager_cache: &Mutex<LruCache<String, Arc<StabilizationManager>>>) -> Result<bool> {
@@ -901,7 +986,11 @@ impl Execute for GyroflowPlugin {
                         rolling_shutter_compensation: param_set.parameter("RollingShutterCompensation")?,
                         rolling_shutter_compensation_only: param_set.parameter("RollingShutterCompensationOnly")?,
                         distortion_aware_border:   param_set.parameter("DistortionAwareBorder")?,
+                        translation_stabilization: param_set.parameter("TranslationStabilization")?,
+                        translation_data:          param_set.parameter("TranslationData")?,
+                        analyze_translation:       param_set.parameter("AnalyzeTranslation")?,
                         manual_lens:               param_set.parameter("ManualLens")?,
+                        manual_lens_choice:        param_set.parameter("ManualLensChoice")?,
                         manual_focal_length:       param_set.parameter("ManualFocalLength")?,
                         manual_sensor_width:       param_set.parameter("ManualSensorWidth")?,
                         manual_distortion_auto:    param_set.parameter("ManualDistortionAuto")?,
@@ -982,6 +1071,7 @@ impl Execute for GyroflowPlugin {
                     },
                     current_file_info:         Arc::new(Mutex::new(None)),
                     current_file_info_pending: Arc::new(AtomicBool::new(false)),
+                    update_notice:             None,
                 };
                 let language = instance_data.params.language();
                 let mut instance_id = instance_data.params.get_string(Params::InstanceId).unwrap_or_default();
@@ -1012,6 +1102,9 @@ impl Execute for GyroflowPlugin {
                 if language != described_language() {
                     relabel_params(&param_set, language);
                 }
+                let instance_data: &mut InstanceData = effect.get_instance_data()?;
+                show_update_notice(&param_set, language, &mut instance_data.update_notice);
+                instance_data.show_generic_profile(&self.gyroflow_plugin.manager_cache);
 
                 OK
             }
@@ -1026,11 +1119,20 @@ impl Execute for GyroflowPlugin {
                     }
                     return OK;
                 }
+                if in_args.get_name()? == UPDATE_NOTICE.0 { return OK; }
+                if in_args.get_name()? == UPDATE_BUTTON.0 {
+                    if in_args.get_change_reason()? == Change::UserEdited {
+                        GyroflowPluginBase::open_gyroflow(Some(""));
+                    }
+                    return OK;
+                }
                 let param_set = effect.parameter_set()?;
                 let instance_data: &mut InstanceData = effect.get_instance_data()?;
                 if in_args.get_name()? == "Language" {
                     relabel_params(&param_set, instance_data.params.language());
                 }
+                let language = instance_data.params.language();
+                show_update_notice(&param_set, language, &mut instance_data.update_notice);
                 if in_args.get_name()? == "LoadCurrent" {
                     CurrentFileInfo::query(instance_data.current_file_info.clone(), instance_data.current_file_info_pending.clone());
                 }
@@ -1067,6 +1169,16 @@ impl Execute for GyroflowPlugin {
                         log::error!("param_changed error: {e:?}");
                         Error::InvalidAction
                     })?;
+                    if matches!(param, Params::Browse | Params::OpenRecentProject | Params::ReloadProject) || (param == Params::ProjectPath && user_edited) {
+                        instance_data.show_generic_profile(&self.gyroflow_plugin.manager_cache);
+                    }
+                    if param == Params::AnalyzeTranslation && user_edited {
+                        let result = instance_data.analyze_translation();
+                        instance_data.plugin.translation_analysis_finished(&mut instance_data.params, result).map_err(|e| {
+                            log::error!("translation_analysis_finished error: {e:?}");
+                            Error::InvalidAction
+                        })?;
+                    }
                     // Chosen in the Inspector, the scaling sets the loaded profile's stretch again, where the Inspector shows it
                     if param == Params::ResolveScaling && user_edited {
                         instance_data.plugin.refresh_lens_stretch(&mut instance_data.params).map_err(|e| {
@@ -1292,6 +1404,24 @@ impl Execute for GyroflowPlugin {
                 // New instances open in the saved default language; one set to another relabels itself
                 let lang = InspectorLanguage::resolve(0);
                 DESCRIBED_CHINESE.store(lang == InspectorLanguage::Chinese, SeqCst);
+                {
+                    let updates = crate::updates::available().notice(lang);
+                    let (id, label, hint) = UPDATE_NOTICE;
+                    let mut notice = param_set.param_define_string(id)?;
+                    notice.set_string_type(ParamStringType::SingleLine)?;
+                    notice.set_label(lang.text(label))?;
+                    notice.set_hint(lang.text(hint))?;
+                    notice.set_secret(updates.is_none())?;
+                    // The host's project doesn't keep it, and it changes nothing in the picture
+                    for property in [c"OfxParamPropPersistant", c"OfxParamPropEvaluateOnChange", c"OfxParamPropAnimates"] {
+                        let _ = <Bool as RawSetter<_>>::set_at(&mut notice, property.as_ptr(), 0, &false);
+                    }
+                    let (id, label, hint) = UPDATE_BUTTON;
+                    let mut button = param_set.param_define_button(id)?;
+                    button.set_label(lang.text(label))?;
+                    button.set_hint(lang.text(hint))?;
+                    button.set_secret(updates.is_none())?;
+                }
                 for param in GyroflowPluginBase::get_param_definitions() {
                     if matches!(&param, ParameterType::Group { id: "AdjustGroup", .. }) {
                         define_rolling_shutter(&mut param_set, lang)?;
@@ -1309,6 +1439,7 @@ impl Execute for GyroflowPlugin {
                 param_set
                     .param_define_page("Main")?
                     .set_children(&[
+                        UPDATE_NOTICE.0, UPDATE_BUTTON.0,
                         "ProjectGroup",
                         "RollingShutterGroup",
                         "ManualLensGroup",

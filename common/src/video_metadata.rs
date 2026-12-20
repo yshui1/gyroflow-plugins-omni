@@ -17,7 +17,6 @@ const SIGMA_FP2_GYRO_SAMPLE_MS: f64 = 1.0;
 #[derive(Default)]
 struct SonyMetadata {
     lens_model: Option<String>,
-    is_xocn: bool,
 }
 
 fn read_sony_xml(xml: impl Read) -> Option<SonyMetadata> {
@@ -33,8 +32,6 @@ fn read_sony_xml(xml: impl Read) -> Option<SonyMetadata> {
                 match (depth, name.local_name.as_str()) {
                     (0, name) if name != "NonRealTimeMeta" => return None,
                     (1, "Lens") => metadata.lens_model = attribute("modelName").map(str::to_owned),
-                    (2, "VideoFrame") => metadata.is_xocn = attribute("videoCodec")
-                        .is_some_and(|codec| codec.starts_with("X-OCN")),
                     _ => {}
                 }
                 depth += 1;
@@ -62,13 +59,13 @@ fn read_sony_mxf_xml(stream: &mut (impl Read + Seek)) -> Option<SonyMetadata> {
     read_sony_xml(&xml[..end + end_tag.len()])
 }
 
-fn load_sony_mxf_metadata(stab: &StabilizationManager, stream: &mut (impl Read + Seek), url: &str) -> bool {
+fn load_sony_mxf_metadata(stab: &StabilizationManager, stream: &mut (impl Read + Seek), url: &str) {
     if !stab.camera_id.read().as_ref().is_some_and(|id| id.brand == "Sony") {
-        return false;
+        return;
     }
     let filename = filesystem::get_filename(url);
-    let Some((stem, ext)) = filename.rsplit_once('.') else { return false; };
-    if !ext.eq_ignore_ascii_case("mxf") { return false; }
+    let Some((stem, ext)) = filename.rsplit_once('.') else { return; };
+    if !ext.eq_ignore_ascii_case("mxf") { return; }
 
     let mut metadata = read_sony_mxf_xml(stream).unwrap_or_default();
     if metadata.lens_model.is_none() {
@@ -79,7 +76,6 @@ fn load_sony_mxf_metadata(stab: &StabilizationManager, stream: &mut (impl Read +
             && let Some(sidecar) = read_sony_xml(xml.get_file().take(SONY_METADATA_LIMIT))
         {
             metadata.lens_model = sidecar.lens_model;
-            metadata.is_xocn |= sidecar.is_xocn;
         }
     }
     if let Some(lens_model) = metadata.lens_model {
@@ -95,7 +91,6 @@ fn load_sony_mxf_metadata(stab: &StabilizationManager, stream: &mut (impl Read +
             gyro.file_metadata = file_metadata.into();
         }
     }
-    metadata.is_xocn
 }
 
 pub fn get_video_metadata<T: Read + Seek>(
@@ -133,8 +128,8 @@ pub fn load_video_file<T: Read + Seek>(
     let metadata = stab.load_video_file(stream, filesize, url, Some(metadata), true)?;
     if metadata.width > 0 && metadata.height > 0 && metadata.duration_s > 0.0 && metadata.fps > 0.0
     {
-        let is_xocn = load_sony_mxf_metadata(stab, stream, url);
-        autoload_local_zoom_profile(stab, is_xocn)?;
+        load_sony_mxf_metadata(stab, stream, url);
+        autoload_local_zoom_profile(stab)?;
         let path = filesystem::url_to_path(url);
         let path = Path::new(&path);
         // Core already checks sidecars for some containers. Fill in when that
@@ -228,17 +223,25 @@ pub(crate) fn zoom_focal_range(profile: &LensProfile) -> Option<(f64, f64)> {
     (max > min).then_some((min, max))
 }
 
-fn autoload_local_zoom_profile(stab: &StabilizationManager, is_xocn: bool) -> Result<(), GyroflowCoreError> {
+/// A zoom profile of the user's folder for a lens the core had no name for yet (an MXF's, `load_sony_mxf_metadata`) or
+/// didn't match. Like the core, only without the camera's own lens data, and one of this recording mode
+fn autoload_local_zoom_profile(stab: &StabilizationManager) -> Result<(), GyroflowCoreError> {
     let Some(camera) = stab.camera_id.read().clone() else { return Ok(()); };
     if camera.identifier.is_empty() || camera.lens_model.trim().is_empty() {
+        return Ok(());
+    }
+    let (size, fps) = { let params = stab.params.read(); (params.size, params.fps) };
+    let recorded = {
+        let gyro = stab.gyro.read();
+        let metadata = gyro.file_metadata.read();
+        gyroflow_core::lens_profile_database::RecordedLens::new(&metadata, size, fps)
+    };
+    if recorded.builtin {
         return Ok(());
     }
     let (min, max) = {
         let gyro = stab.gyro.read();
         let metadata = gyro.file_metadata.read();
-        if !is_xocn && metadata.lens_profile.as_ref().is_some_and(Value::is_object) {
-            return Ok(());
-        }
         metadata.lens_positions.values().filter(|f| f.is_finite() && **f > 0.0)
             .fold((f64::INFINITY, 0.0_f64), |(min, max), &f| (min.min(f), max.max(f)))
     };
@@ -254,7 +257,7 @@ fn autoload_local_zoom_profile(stab: &StabilizationManager, is_xocn: bool) -> Re
     let id = camera.get_identifier_for_autoload();
     let selection = {
         let db = stab.lens_profile_db.read();
-        if !is_xocn && max <= min * 1.002 && db.contains_id(&id) {
+        if max <= min * 1.002 && db.contains_id(&id) {
             return Ok(());
         }
         let local = gyroflow_core::settings::data_dir().join("lens_profiles");
@@ -282,7 +285,8 @@ fn autoload_local_zoom_profile(stab: &StabilizationManager, is_xocn: bool) -> Re
                 || (profile.calib_dimension.w, profile.calib_dimension.h) != (camera.video_width, camera.video_height)
                 || (profile.fps * 1000.0).round() as usize != camera.fps
                 || (!profile.camera_setting.is_empty() && !camera.camera_setting.is_empty()
-                    && !profile.camera_setting.eq_ignore_ascii_case(&camera.camera_setting)) {
+                    && !profile.camera_setting.eq_ignore_ascii_case(&camera.camera_setting))
+                || !recorded.is_fitted_by(profile, &id) {
                 return None;
             }
             let (start, end) = zoom_focal_range(profile)?;
@@ -426,13 +430,12 @@ mod tests {
         stream.set_position(2);
         let metadata = read_sony_mxf_xml(&mut stream).unwrap();
         assert_eq!(metadata.lens_model.as_deref(), Some("17-40mm F1.8 DC | Art 025"));
-        assert!(metadata.is_xocn);
         assert_eq!(stream.position(), 2);
     }
 
     #[test]
-    #[ignore = "requires the FX5 X-OCN recording and installed Sigma zoom profile"]
-    fn sony_fx5_xocn_loads_the_measured_zoom_profile() {
+    #[ignore = "requires the FX5 X-OCN recording"]
+    fn sony_fx5_xocn_uses_the_cameras_lens() {
         let path = std::env::var("GYROFLOW_FX5_SAMPLE").expect("set GYROFLOW_FX5_SAMPLE");
         let url = filesystem::path_to_url(&path);
         let mut stream = std::fs::File::open(&path).unwrap();
@@ -441,7 +444,8 @@ mod tests {
         let video = load_video_file(&stab, &mut stream, size, &url).unwrap();
         assert_eq!((video.width, video.height), (3840, 2160));
         assert_eq!(stab.camera_id.read().as_ref().unwrap().lens_model, "17-40mm F1.8 DC | Art 025");
-        assert_eq!(stab.lens.read().identifier, "sony-ilme-fx5-17.00mm-3840x2160@23976-zoom-17-40");
+        // Whatever profiles are installed: one calibrated in 4K is of more of the sensor
+        assert_eq!(stab.lens.read().distortion_model.as_deref(), Some("sony"));
     }
 
     #[test]

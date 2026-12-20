@@ -74,6 +74,79 @@ pub fn clip_lens_metadata(stab: &StabilizationManager) -> (Option<f64>, Option<f
     (focal_mm.or_else(|| video_metadata::sidecar_lens(stab).0), clip_sensor_width_mm(stab))
 }
 
+/// Whether the clip has a lens to stabilize with: a calibrated profile (matched, loaded or its project's), or the camera's
+/// own distortion data per frame (Sony). A focal length alone, which the core makes a profile "Not calibrated" of, is none
+pub fn has_lens(stab: &StabilizationManager) -> bool {
+    let calibrated = {
+        let lens = stab.lens.read();
+        !lens.fisheye_params.distortion_coeffs.is_empty() || lens.has_interpolations()
+    };
+    calibrated || stab.gyro.read().file_metadata.read().lens_params.values().any(|l| !l.distortion_coefficients.is_empty())
+}
+
+/// Whether the generic profile is the lens for a clip by default: it has no other (`has_lens`), and `focal_mm` and
+/// `sensor_width_mm` are what its metadata says (`clip_lens_metadata`)
+pub fn is_default_for(stab: &StabilizationManager, focal_mm: Option<f64>, sensor_width_mm: Option<f64>) -> bool {
+    let Some(focal_mm) = focal_mm else { return false; };
+    if has_lens(stab) { return false; }
+    // A few mm on a sensor of unknown size is a phone's or an action camera's, nowhere near the full frame it'd be taken for
+    if sensor_width_mm.is_none() && focal_mm < 10.0 { return false; }
+    // Zooming with the focal length in pixels: the core follows it per frame without a profile, and one focal length doesn't
+    let gyro = stab.gyro.read();
+    let md = gyro.file_metadata.read();
+    !(md.lens_focal_length_varies() && md.lens_params.values().any(|l| l.pixel_focal_length.is_some()))
+}
+
+/// Whether the camera's lens data is in square pixels, as far as it tells: a pixel aspect is the lens's squeeze then, not
+/// the recording format's (a 1440x1080 recording of a spherical lens)
+pub fn records_square_pixels(stab: &StabilizationManager) -> bool {
+    let gyro = stab.gyro.read();
+    let md = gyro.file_metadata.read();
+    md.lens_params.values().find_map(|l| l.valid_pixel_focal_length()).is_none_or(|(fx, fy)| (fx / fy - 1.0).abs() < 0.02)
+}
+
+/// Makes the camera's own lens data, where that's the lens, an anamorphic lens's: `stretch` (horizontal, vertical) is what
+/// de-squeezes the recorded frame. The camera tells the focal length and distortion of a spherical lens, with no word of
+/// the squeeze (Sony); across the squeeze axis the lens images with a focal length that many times shorter. In the
+/// recorded pixels, as a calibrated anamorphic profile is used here, its stretch at 1. A profile, which has its squeeze in
+/// its own camera matrix, stays as it is. Returns whether it did
+pub fn squeeze_camera_lens(stab: &StabilizationManager, stretch: (f64, f64)) -> bool {
+    let valid = |s: f64| if s.is_finite() && s > 1.0 { s } else { 1.0 };
+    let (h, v) = (valid(stretch.0), valid(stretch.1));
+    if h < 1.001 && v < 1.001 { return false; }
+    {
+        let lens = stab.lens.read();
+        if !lens.fisheye_params.distortion_coeffs.is_empty() || lens.has_interpolations()
+            || lens.input_horizontal_stretch > 1.001 || lens.input_vertical_stretch > 1.001 { return false; }
+    }
+    let (width, height) = { let size = stab.params.read().size; (size.0 as f64, size.1 as f64) };
+    {
+        let mut gyro = stab.gyro.write();
+        let mut md = gyro.file_metadata.read().clone();
+        let mut squeezed = false;
+        for l in md.lens_params.values_mut() {
+            // Where the camera has it in mm only, as the core works it out from the pixel pitch and the capture area
+            let focal = l.valid_pixel_focal_length().map(|f| (f.0 as f64, f.1 as f64)).or_else(|| {
+                if !l.has_geometry() { return None; }
+                let (mm, pitch, area) = (l.valid_focal_length()? as f64 * 1_000_000.0, l.pixel_pitch?, l.capture_area_size?);
+                Some((mm / (pitch.0 as f64 * area.0 as f64) * width, mm / (pitch.1 as f64 * area.1 as f64) * height))
+            });
+            if let Some((fx, fy)) = focal {
+                l.pixel_focal_length = Some(((fx / h) as f32, (fy / v) as f32));
+                squeezed = true;
+            }
+        }
+        if !squeezed { return false; }
+        gyro.file_metadata = md.into();
+    }
+    if let [x, y, ..] = stab.lens.write().fisheye_params.camera_matrix.as_mut_slice() {
+        x[0] /= h;
+        y[1] /= v;
+    }
+    log::info!("The camera's lens data taken for an anamorphic lens's, by the input stretch: {h} x {v}");
+    true
+}
+
 /// Replaces the lens with the generic one, sized on the clip's own sensor area when it reports it
 pub fn apply(stab: &StabilizationManager, lens: &ManualLens) -> crate::PluginResult<()> {
     let (width, height) = stab.params.read().size;

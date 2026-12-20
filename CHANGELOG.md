@@ -1,7 +1,20 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
+- Added **Translation stabilization**: reduces the shake of the camera's position (footsteps, sway, forward and back bobbing), which motion data can't show. It's measured from the video, and the new checkbox switches it. Ported from the NiYien Gyroflow fork.
+  - In Resolve, click **Analyze translation** below the checkbox. It reads the whole clip, whatever part of it is on the timeline, shows its progress (in a window with Cancel on Windows and macOS), and the measurement is saved in the Resolve project with the effect. Gyroflow has to be first in the node tree, as the nodes before it change the picture it measures. On a timeline slower than the clip, or on a retimed clip, some frames can't be read and it says so.
+  - Or analyze in the Gyroflow Omni app (Motion data > Translation stabilization > Analyze) and save the project. All the plugins apply it.
+- OpenFX: a notice at the top of the Inspector says when a newer Gyroflow (Omni) app or plugin has been released, with a button that opens Gyroflow to update it. It's hidden while everything is up to date. GitHub is asked for the latest releases in the background, at most twice a day.
+- Sony X-OCN clips use the camera's own lens data first too. A zoom profile of the same size and frame rate used to be loaded over it, also one calibrated in 4K, which records more of the sensor: its focal length was 17 % too short.
+- A lens profile isn't loaded by itself any more when its focal length is over 10 % off the camera's: it's of a recording mode that uses another area of the sensor.
+- A matching lens profile is now loaded for Sony clips that only record a focal length and no distortion. That was taken for lens data of the camera's own, and the profile passed over.
+- OpenFX in Resolve: the clip's Pixel Aspect Ratio (Clip Attributes) is taken for the lens's squeeze when the lens itself doesn't tell (the camera's own data, or the generic profile switched on by itself) and no input stretch is set.
+- Fixed anamorphic clips stabilized with the camera's own lens data (Sony, without a matching lens profile): the **Input horizontal/vertical stretch** you set now also squeezes the lens, not only the framing. The horizontal shake was corrected with a focal length too long by the squeeze, and the roll as if the picture weren't squeezed.
+- Fixed corners cut off the picture with Lens correction at 0, with lens profiles whose distortion curve ends just outside of the frame (wide calibrations mostly).
+- **Use generic profile** switches on by itself when a clip has no lens profile (none matches, and the camera recorded no distortion data) but its metadata has the focal length. Loading or selecting a lens profile switches it off. Once you switch it or change its settings yourself, it stays as you left it until you load a lens profile. Saved effects keep their setting.
+- A correction the app measured from the video ("Optical correction") now also applies to projects with an anamorphic lens. The plugins work in the recorded pixels with the lens's stretch at 1x, and the rounding alone made them take it for out of date.
+- Auto zoom on clips without rolling shutter correction (global shutter cameras such as the A9 III) now accounts for the IBIS/OIS shift on every point of the frame's edge, not only on the first one.
 - OpenFX in Resolve: **Resolve scaling** and **De-squeeze before effect** on Auto now work however Resolve was started. The plugin looked for Resolve's `fuscript` in the working directory, which is Resolve's own folder only when it's started from its shortcut. Started by another app, it wasn't found, and without a word the clip was taken to have square pixels, fitted to the timeline: a 2x clip with its PAR set was stabilized, IBIS roll included, in the wrong proportions. `fuscript` is now found next to Resolve's executable, and the log says when it can't be found or Resolve can't be read.
 - OpenFX in Resolve: Auto reads the pixel aspect of all the timeline's clips (up to 200), not only of the one under the playhead.
 - OpenFX in Resolve: **De-squeeze before effect** on Yes takes the squeeze from the loaded lens profile while the Input stretch controls are at 1x. Loading a profile sets them to 1x with Scale full frame with crop, so Yes did nothing there.

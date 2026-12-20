@@ -204,6 +204,7 @@ impl ArbString {
 pub fn define_param(params: &mut ae::Parameters<Params>, x: ParameterType, _group: Option<&'static str>) {
     match x {
         ParameterType::HiddenString { id } => {
+            if id == "TranslationData" { return; } // Analyze translation isn't there
             let p = Params::from_str(id).unwrap();
             params.add_customized(p, id, ae::ArbitraryDef::setup(|f| {
                 f.set_default(ArbString::EMPTY).unwrap();
@@ -229,7 +230,7 @@ pub fn define_param(params: &mut ae::Parameters<Params>, x: ParameterType, _grou
         ParameterType::Button { id, label, .. } => {
             if id == "CreateCamera" && !params.in_data().is_after_effects() { return; }
             let p = Params::from_str(id).unwrap();
-            if p == Params::LoadCurrent { return; }
+            if p == Params::LoadCurrent || p == Params::AnalyzeTranslation { return; } // The host hands its frames in renders only
             params.add_with_flags(p, "", ae::ButtonDef::setup(|f| { f.set_label(label); }), ParamFlag::SUPERVISE | ParamFlag::CANNOT_TIME_VARY, ParamUIFlags::empty()).unwrap();
         }
         ParameterType::Text { id, label, .. } => {
